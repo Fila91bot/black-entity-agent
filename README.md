@@ -41,7 +41,6 @@ Većina današnjih AI aplikacija pati od dva velika problema:
   - Strogi **System Prompt** s pravilima i prihvatnim kriterijima.
   - **Specijalizirane AI alate** sa Zod shemama.
   - **Gotov produkcijski Next.js kod** spreman za kopiranje u projekt.
-  - **Gumb za instantno testiranje** generiranog agenta u chatu.
 - ✦ **Bez plaćenih API ključeva za alate:** Ugrađeni servisi za vremensku prognozu (Open-Meteo), kalkulator i točno vrijeme rade potpuno besplatno bez ikakve registracije.
 - ✦ **HTTP Streaming u stvarnom vremenu:** Riječi i koraci izvršavanja alata ispisuju se trenutno bez kašnjenja.
 - ✦ **Multi-Step Tool Execution (`stepCountIs: 5`):** Model samostalno poziva alate, čita rezultate i koristi ih za konačni zaključak.
@@ -66,19 +65,20 @@ Većina današnjih AI aplikacija pati od dva velika problema:
                          │                                                 │
                          ▼                                                 ▼
           ┌─────────────────────────────┐                   ┌─────────────────────────────┐
-          │   NVIDIA Nemotron 3 Ultra   │                   │    Multi-Model Gateway      │
+          │   NVIDIA Nemotron 3 Ultra
+          |   ssh agent@2.29.208.74     │                   │    Multi-Model Gateway      │
           │   (Glavni Arhitekt koda)    │                   │ • Nemotron 3 Ultra (550B)   │
-          │ • Generira System Prompte   │                   │ • Gemini 2.0 Flash          │
-          │ • Kreira Zod alate          │                   │ • Llama 3.3 70B             │
-          │ • Piše Next.js kod          │                   │ • DeepSeek V3 / GPT-4o Mini │
+          │ • Generira System Prompte   │                   │ • Gema4 26B A4B(free for now)
+          │ • Kreira Zod alate          │                   │              +              │
+          │ • Piše Next.js kod          │                   │  │439 models OpenRouter
           └─────────────────────────────┘                   └──────────────┬──────────────┘
                                                                            │
                                                             ┌──────────────┴──────────────┐
                                                             ▼                             ▼
-                                                     [ Besplatni Alati ]         [ Server Bridge ]
-                                                     • Open-Meteo prognoza       • black-entity-agent
-                                                     • Siguran kalkulator        • agent@2.29.208.74
-                                                     • Točno lokalno vrijeme     • Port 8000 tunel
+                                                     [ Besplatni Alati ]         [439 OpenRouter ]
+                                                     • Open-Meteo prognoza       [  AI models    ]
+                                                     • Siguran kalkulator        
+                                                     • Točno lokalno vrijeme     
 ```
 
 ---
@@ -96,10 +96,9 @@ Namijenjeno programerima koji žele brzo dobiti specijaliziranog agenta za svoj 
    - **System Prompt** s strogim ograničenjima i pravilima.
    - **AI Alate (Tools)** sa Zod shemama.
    - **Gotov Next.js TypeScript kod** koji možete preuzeti na gumb **"Kopiraj Kod"**.
-   - **Testiraj u Chatu** gumb za trenutno isprobavanje u istom prozoru.
 
 ### 2. 💬 Chat Gateway
-Namijenjeno brzom testiranju modela i interaktivnom razgovoru.
+Namijenjeno interaktivnom razgovoru za ideje ili objašnenje koda ili opčeniti razgovor
 
 - Odaberite željeni model iz padajućeg izbornika u zaglavlju.
 - Model automatski poziva dostupne alate kad ga pitate za prognozu vremena, matematički račun ili točno vrijeme.
@@ -109,10 +108,10 @@ Namijenjeno brzom testiranju modela i interaktivnom razgovoru.
 
 ## 🤖 Podržani Modeli i Cijene
 
-| Model | Dobavljač | Specijalizacija | Cijena |
+| Model | Dobavljač | Specijalizacija | paid/free |
 | :--- | :--- | :--- | :--- |
-| **NVIDIA Nemotron 3 Ultra (550B)** | OpenRouter | **Glavni Arhitekt • Kodiranje & Orkestracija** | **100% Besplatno** |
-| **Google Gemini 2.0 Flash** | OpenRouter | Ekstremno brz, multimodalni upiti | **100% Besplatno** |
+| **NVIDIA Nemotron 3 Ultra (550B)** | OpenRouter API --> Host na serveru ssh agent@2.29.208.74 | **Glavni Arhitekt • Kodiranje & Orkestracija** | **100% Besplatno** |
+| **Google Gemini modeli dostupni na OpenRouter-u** | OpenRouter | Ekstremno brz, multimodalni upiti | **100% Besplatno** + modeli uz naplatu |
 | **Meta Llama 3.3 70B** | OpenRouter | Vrhunski open-source jezični model | **100% Besplatno** |
 | **DeepSeek V3** | OpenRouter | Vrhunsko logičko zaključivanje | Ultra jeftino (~$0.14 / 1M) |
 | **OpenAI GPT-4o Mini** | OpenAI | Standardni pouzdani OpenAI model | Ultra jeftino (~$0.15 / 1M) |
@@ -135,13 +134,6 @@ Vaš poslužitelj na adresi **`2.29.208.74`** udomljuje Go orkestracijski sustav
 SSH pristup je konfiguriran bez zaporke:
 ```bash
 ssh agent@2.29.208.74
-```
-
-Ako na poslužitelju pokrenete lokalni servis na portu 8000, možete ga povezati s ovom aplikacijom putem SSH tunela:
-```bash
-ssh -L 8000:localhost:8000 -N -f agent@2.29.208.74
-```
-
 ---
 
 ## ⚙️ Instalacija i Pokretanje
@@ -190,7 +182,6 @@ ai-gateway/
 │   ├── layout.tsx             # Root layout s fontovima
 │   └── page.tsx               # Glavno sučelje (AI Studio + Chat Gateway)
 ├── .env.local                 # Privatni API ključevi (nije u git-u)
-├── GEMINI.md                  # Status i zabilješke o napretku
 ├── QUICKRUN.md                # Brzi vodič za pokretanje u 3 koraka
 ├── next.config.ts             # Next.js konfiguracija
 ├── package.json               # Popis paketa i ovisnosti
