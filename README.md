@@ -72,7 +72,7 @@ TAVILY_API_KEY=tvly-...   # opcionalno, web pretraga u Chatu (bez njega radi key
 
 Za Build tab mora biti otvoren SSH tunel prema serveru:
 ```bash
-ssh -L 8091:localhost:8091 -N -f agent@2.29.208.74
+ssh -L 8091:localhost:8091 -N -f agent@<IP-adresa-servera>
 ```
 
 ## Modeli
