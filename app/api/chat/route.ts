@@ -1,4 +1,3 @@
-import { createOpenAI } from '@ai-sdk/openai';
 import {
   streamText,
   UIMessage,
@@ -7,21 +6,8 @@ import {
   stepCountIs,
 } from 'ai';
 import { z } from 'zod';
-
-// ─── PROVIDER KLIJENTI ────────────────────────────────────────────────────────
-
-const openaiClient = createOpenAI({
-  apiKey: process.env.OPENAI_API_KEY,
-});
-
-const openrouterClient = createOpenAI({
-  baseURL: 'https://openrouter.ai/api/v1',
-  apiKey: process.env.OPENROUTER_API_KEY,
-  headers: {
-    'HTTP-Referer': 'http://localhost:3000',
-    'X-Title': 'AI Gateway',
-  },
-});
+import { openaiClient, openrouterClient } from '@/lib/ai-clients';
+import { evaluateMathExpression } from '@/lib/math-eval';
 
 // ─── MODEL RESOLVER ───────────────────────────────────────────────────────────
 // Chat ne koristi server:nemotron — taj model je isključivo za Studio.
@@ -372,13 +358,11 @@ export async function POST(req: Request) {
           inputSchema: z.object({
             expression: z
               .string()
-              .describe('Matematički izraz, npr. "45 * 12 + 150"'),
+              .describe('Matematički izraz, npr. "45 * 12 + 150" ili "2^8"'),
           }),
           execute: async ({ expression }) => {
             try {
-              const sanitized = expression.replace(/[^0-9+\-*/().^% e]/g, '');
-              // eslint-disable-next-line no-new-func
-              const rez = Function(`"use strict"; return (${sanitized})`)();
+              const rez = evaluateMathExpression(expression);
               return { izraz: expression, rezultat: rez };
             } catch {
               return { greska: `Neispravan izraz: ${expression}` };

@@ -53,12 +53,16 @@ function inferCapabilities(model: OpenRouterModelData): Capability[] {
 export async function GET() {
   try {
     // Pokušaj dohvatiti OpenRouter katalog
+    const headers: Record<string, string> = {
+      'HTTP-Referer': 'http://localhost:3000',
+      'X-Title': 'AI Gateway',
+    };
+    if (process.env.OPENROUTER_API_KEY) {
+      headers.Authorization = `Bearer ${process.env.OPENROUTER_API_KEY}`;
+    }
+
     const orRes = await fetch('https://openrouter.ai/api/v1/models', {
-      headers: {
-        Authorization: `Bearer ${process.env.OPENROUTER_API_KEY}`,
-        'HTTP-Referer': 'http://localhost:3000',
-        'X-Title': 'AI Gateway',
-      },
+      headers,
       next: { revalidate: 300 }, // cache 5 minuta
     });
 

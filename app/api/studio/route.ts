@@ -1,7 +1,7 @@
-import { createOpenAI } from '@ai-sdk/openai';
 import { generateObject } from 'ai';
 import { z } from 'zod';
 import { isServerModel } from '@/lib/model-registry';
+import { openaiClient, openrouterClient } from '@/lib/ai-clients';
 
 // Server orchestrator zadaci znaju trajati i preko sat vremena (puna agentska
 // petlja: pisanje koda, build, lint, popravci u krug) — zato ova ruta NIKAD
@@ -11,19 +11,6 @@ export const maxDuration = 60;
 
 const NEMOTRON_MODEL = 'nvidia/nemotron-3-ultra-550b-a55b:free';
 const DASHBOARD_BASE = 'http://127.0.0.1:8091';
-
-const openrouterClient = createOpenAI({
-  baseURL: 'https://openrouter.ai/api/v1',
-  apiKey: process.env.OPENROUTER_API_KEY,
-  headers: {
-    'HTTP-Referer': 'http://localhost:3000',
-    'X-Title': 'AI Agent Studio',
-  },
-});
-
-const openaiClient = createOpenAI({
-  apiKey: process.env.OPENAI_API_KEY,
-});
 
 function resolveStudioModel(modelId?: string) {
   if (!modelId || isServerModel(modelId)) {
@@ -184,13 +171,19 @@ ${serverContext ? `\n\nDODATNI STANDARDI SA SERVERA (primijeni SAMO dijelove rel
     let lastError: unknown;
     for (let attempt = 1; attempt <= 3; attempt++) {
       try {
-        const result = await generateObject({ model, schema: agentSchema, prompt: systemInstruction });
+        const result = await generateObject({
+          model,
+          schema: agentSchema,
+          prompt: systemInstruction,
+          abortSignal: AbortSignal.any([req.signal, AbortSignal.timeout(45_000)]),
+        });
         return new Response(JSON.stringify({ mode: 'sync', agent: { ...result.object, source: 'sync' } }), {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
         });
       } catch (e) {
         lastError = e;
+        if (req.signal.aborted) break;
         if (attempt < 3) await new Promise((r) => setTimeout(r, 1000 * attempt));
       }
     }

@@ -6,7 +6,7 @@ import remarkGfm from 'remark-gfm';
 import { useState, useRef, useEffect } from 'react';
 import { useModelRegistry } from '@/hooks/useModelRegistry';
 import ModelSelector from '@/components/ModelSelector';
-import { getModelById, formatContextSize } from '@/lib/model-registry';
+import { getModelById } from '@/lib/model-registry';
 
 interface GeneratedAgent {
   agentName: string;
@@ -94,7 +94,6 @@ export default function Home() {
   } = useModelRegistry();
 
   const selectedChatModelDef = getModelById(selectedChatModel, chatModels.length ? chatModels : []);
-  const selectedStudioModelDef = getModelById(selectedStudioModel, studioModels.length ? studioModels : []);
 
   const [chatInput, setChatInput] = useState('');
   const messagesEndRef = useRef<HTMLDivElement>(null);
@@ -102,8 +101,26 @@ export default function Home() {
   const { messages, sendMessage, status, stop, error } = useChat();
   const isStreaming = status === 'streaming' || status === 'submitted';
 
+  const [messageModels, setMessageModels] = useState<Record<string, string>>({});
+  const pendingModelNameRef = useRef<string>(selectedChatModelDef?.name ?? 'Model');
+
+  useEffect(() => {
+    const missing = messages.filter((m) => m.role !== 'user' && !(m.id in messageModels));
+    if (missing.length === 0) return;
+    setMessageModels((prev) => {
+      const next = { ...prev };
+      for (const m of missing) {
+        if (!(m.id in next)) {
+          next[m.id] = pendingModelNameRef.current;
+        }
+      }
+      return next;
+    });
+  }, [messages, messageModels]);
+
   const [attachments, setAttachments] = useState<File[]>([]);
   const [previews, setPreviews] = useState<Record<string, string>>({});
+  const previewsRef = useRef<Record<string, string>>({});
   const [isDraggingFile, setIsDraggingFile] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -120,9 +137,16 @@ export default function Home() {
     Object.entries(previews).forEach(([key, url]) => {
       if (!next[key]) URL.revokeObjectURL(url);
     });
+    previewsRef.current = next;
     setPreviews(next);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [attachments]);
+
+  useEffect(() => {
+    return () => {
+      Object.values(previewsRef.current).forEach((url) => URL.revokeObjectURL(url));
+    };
+  }, []);
 
   const addFiles = (incoming: FileList | File[] | null | undefined) => {
     if (!incoming) return;
@@ -217,13 +241,14 @@ export default function Home() {
       const t = setTimeout(() => setShowResult(true), 320);
       return () => clearTimeout(t);
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isGeneratingAgent, generatedAgent]);
 
   const handleChatSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     const trimmed = chatInput.trim();
     if ((!trimmed && attachments.length === 0) || isStreaming) return;
+
+    pendingModelNameRef.current = selectedChatModelDef?.name ?? selectedChatModel;
 
     sendMessage(
       {
@@ -255,13 +280,23 @@ export default function Home() {
 
   const pollStudioStatus = () => {
     stopPolling();
+    let consecutiveFailures = 0;
+    const MAX_POLL_FAILURES = 5;
+
     pollTimerRef.current = setInterval(async () => {
       try {
         const res = await fetch('/api/studio/status', { cache: 'no-store' });
         const data = await res.json().catch(() => ({}));
         if (!res.ok) {
+          consecutiveFailures += 1;
+          if (consecutiveFailures >= MAX_POLL_FAILURES) {
+            stopPolling();
+            setStudioError(data.error || 'Izgubljena veza sa serverom ili SSH tunelom. Provjeri tunel i pokušaj ponovno.');
+            setIsGeneratingAgent(false);
+          }
           return;
         }
+        consecutiveFailures = 0;
         if (Array.isArray(data?.logTail)) {
           setLiveLogTail(data.logTail.slice(-14));
         }
@@ -270,7 +305,12 @@ export default function Home() {
           await fetchStudioResult();
         }
       } catch {
-        // preskoči ovaj krug
+        consecutiveFailures += 1;
+        if (consecutiveFailures >= MAX_POLL_FAILURES) {
+          stopPolling();
+          setStudioError('Izgubljena veza sa serverom ili SSH tunelom. Provjeri tunel i pokušaj ponovno.');
+          setIsGeneratingAgent(false);
+        }
       }
     }, 4000);
   };
@@ -598,7 +638,7 @@ export default function Home() {
                   const isUser = message.role === 'user';
                   return (
                     <div key={message.id} className={`gw-msg ${isUser ? 'gw-msg-user' : 'gw-msg-assistant'}`}>
-                      {!isUser && <span className="gw-tag">{selectedChatModelDef?.name ?? 'Model'}</span>}
+                      {!isUser && <span className="gw-tag">{messageModels[message.id] ?? selectedChatModelDef?.name ?? 'Model'}</span>}
                       {message.parts.map((part, index) => {
                         if (part.type === 'text') {
                           // Korisnikova poruka: običan tekst. Odgovor modela: markdown (naslovi, tablice, kod...).
@@ -644,6 +684,7 @@ export default function Home() {
                           if (isImage) {
                             return (
                               <a key={`${message.id}-${index}`} href={filePart.url} target="_blank" rel="noopener noreferrer">
+                                {/* eslint-disable-next-line @next/next/no-img-element */}
                                 <img src={filePart.url} alt={filePart.filename || 'Priložena slika'} className="gw-img-attach" />
                               </a>
                             );
@@ -758,6 +799,7 @@ export default function Home() {
                 const preview = previews[fileKey(file)];
                 return (
                   <div key={fileKey(file)} className="gw-attach-chip">
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
                     {isImage && preview ? <img src={preview} alt={file.name} /> : <span className="gw-file-icon">·</span>}
                     <div className="flex flex-col leading-tight">
                       <span style={{ maxWidth: 120, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{file.name}</span>

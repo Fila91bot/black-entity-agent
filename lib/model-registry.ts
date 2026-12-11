@@ -285,49 +285,7 @@ export function isServerModel(id: string): boolean {
   return id.startsWith('server:');
 }
 
-export function isOpenRouterModel(id: string, registry: ModelDefinition[] = STATIC_MODEL_REGISTRY): boolean {
-  const model = getModelById(id, registry);
-  return model?.provider === 'openrouter';
-}
-
-export function getCapabilityLabel(cap: Capability): string {
-  const labels: Record<Capability, string> = {
-    chat: '💬 Chat',
-    code: '💻 Kod',
-    reasoning: '🧠 Razmišljanje',
-    vision: '👁️ Vizija',
-    tools: '🔧 Alati',
-    'long-context': '📚 Dugi kontekst',
-    fast: '⚡ Brz',
-  };
-  return labels[cap] ?? cap;
-}
-
 export function formatContextSize(contextK: number): string {
   if (contextK >= 1000) return `${contextK / 1000}M`;
   return `${contextK}K`;
-}
-
-export function getProviderLabel(provider: Provider): string {
-  const labels: Record<Provider, string> = {
-    openrouter: 'OpenRouter',
-    openai: 'OpenAI',
-    server: '🖥️ Server',
-  };
-  return labels[provider] ?? provider;
-}
-
-export function getProviderColor(provider: Provider): string {
-  const colors: Record<Provider, string> = {
-    openrouter: 'text-purple-600 dark:text-purple-400',
-    openai: 'text-green-600 dark:text-green-400',
-    server: 'text-orange-600 dark:text-orange-400',
-  };
-  return colors[provider] ?? 'text-zinc-500';
-}
-
-export function getTierColor(tier: ModelTier): string {
-  return tier === 'free'
-    ? 'bg-emerald-100 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300 border-emerald-300 dark:border-emerald-800'
-    : 'bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border-amber-300 dark:border-amber-800';
 }
