@@ -1315,6 +1315,9 @@ func runTool(name string, rawArgs string) string {
 	}
 
 	switch name {
+	case "save_plan":
+		return savePlanTool(args)
+
 	case "list_skills":
 		out, err := listSkills()
 		if err != nil {
@@ -1619,6 +1622,20 @@ func toolsSchema() []ToolDef {
 		{
 			Type: "function",
 			Function: ToolFunctionDef{
+				Name:        "save_plan",
+				Description: "Sprema tvoj plan (popis datoteka, glavni tipovi i funkcije, redoslijed). Orchestrator ga prikazuje u svakom koraku i nikad ne skraćuje. Pozovi ga PRVI, prije pisanja koda; ažuriraj ako promijeniš strukturu.",
+				Parameters: map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"plan": map[string]any{"type": "string", "description": "Kratki plan, najviše ~2000 znakova"},
+					},
+					"required": []string{"plan"},
+				},
+			},
+		},
+		{
+			Type: "function",
+			Function: ToolFunctionDef{
 				Name:        "search_web",
 				Description: "Pretražuje web (Tavily) i vraća kratki sažetak, naslove, URL-ove i kratke isječke za dani upit. Koristi PRIJE pisanja koda kad nisi 100% siguran u točan naziv paketa, API poziv ili sintaksu neke biblioteke — ne izmišljaj, provjeri.",
 				Parameters: map[string]any{
@@ -1637,7 +1654,7 @@ func workerToolsSchema() []ToolDef {
 	var tools []ToolDef
 	for _, tool := range toolsSchema() {
 		switch tool.Function.Name {
-		case "create_task", "update_task", "list_tasks", "delegate_task":
+		case "create_task", "update_task", "list_tasks", "delegate_task", "save_plan":
 			continue
 		default:
 			tools = append(tools, tool)
@@ -1932,16 +1949,52 @@ const (
 	compactToolResultMax  = 600
 	compactToolResultKeep = 400
 	compactArgValueMax    = 300
+	// pametno sažimanje (2026-12-11): rezultati "jeftinih" alata režu se jako,
+	// a ono što je model napisao ili pročitao iz vlastitog koda sažima se
+	// blaže (pun pregled koda ionako drži buildProjectOverview).
+	compactVolatileKeep = 200 // list_files, search_web, execute_command, skillovi, ploča
+	compactReadFileKeep = 900 // read_file
+	compactCodeArgMax   = 700 // content/new_text/old_text u write/replace/append
 )
 
 const compactedNote = "\n...(stariji izlaz skraćen da razgovor ne preraste; ako ti treba cijeli sadržaj, pozovi alat ponovno)"
 
+// toolCallInfo veže ID poziva uz ime alata, da znamo što je koji rezultat.
+func toolNamesByID(messages []ChatMessage) map[string]string {
+	names := map[string]string{}
+	for _, m := range messages {
+		for _, tc := range m.ToolCalls {
+			names[tc.ID] = tc.Function.Name
+		}
+	}
+	return names
+}
+
+func toolResultKeep(name string) int {
+	switch name {
+	case "list_files", "search_web", "execute_command", "list_skills", "read_skill",
+		"list_tasks", "create_task", "update_task", "delegate_task":
+		return compactVolatileKeep
+	case "read_file":
+		return compactReadFileKeep
+	}
+	return compactToolResultKeep
+}
+
 func compactHistory(messages []ChatMessage) {
 	end := len(messages) - compactKeepRecent
+	names := toolNamesByID(messages)
 	for i := 2; i < end; i++ {
 		m := &messages[i]
-		if m.Role == "tool" && m.Content != nil && len(*m.Content) > compactToolResultMax {
-			m.Content = strPtr(truncateUTF8((*m.Content), compactToolResultKeep) + compactedNote)
+		if m.Role == "tool" && m.Content != nil {
+			keep := toolResultKeep(names[m.ToolCallID])
+			limit := compactToolResultMax
+			if keep > limit {
+				limit = keep + 100
+			}
+			if len(*m.Content) > limit {
+				m.Content = strPtr(truncateUTF8((*m.Content), keep) + compactedNote)
+			}
 		}
 		for j := range m.ToolCalls {
 			m.ToolCalls[j].Function.Arguments = compactArguments(m.ToolCalls[j].Function.Arguments)
@@ -1952,7 +2005,7 @@ func compactHistory(messages []ChatMessage) {
 // compactArguments skraćuje duge tekstualne vrijednosti u JSON argumentima
 // poziva alata, a rezultat ostaje ispravan JSON.
 func compactArguments(raw string) string {
-	if len(raw) <= compactToolResultMax {
+	if len(raw) <= compactArgValueMax {
 		return raw
 	}
 	var args map[string]any
@@ -1961,8 +2014,12 @@ func compactArguments(raw string) string {
 	}
 	changed := false
 	for k, v := range args {
-		if str, ok := v.(string); ok && len(str) > compactArgValueMax {
-			args[k] = truncateUTF8(str, compactArgValueMax) + "...(skraćeno - već zapisano na disk)"
+		max := compactArgValueMax
+		if k == "content" || k == "new_text" || k == "old_text" {
+			max = compactCodeArgMax
+		}
+		if str, ok := v.(string); ok && len(str) > max {
+			args[k] = truncateUTF8(str, max) + "...(skraćeno - cijeli sadržaj je na disku, a potpisi su u pregledu projekta)"
 			changed = true
 		}
 	}
@@ -2168,7 +2225,8 @@ Pravila rada:
 5. Svaki delegirani zadatak mora imati konkretan cilj, ulogu, uski scope kao relativne putanje/datoteke i mjerljive acceptance kriterije. Dodaj dependencies kad postoje; podagent ne smije raditi prije njihova dovršetka.
 6. Koristi list_tasks za pregled i ne označavaj zadatak dovršenim bez stvarnog rezultata. Podagent radi bez daljnjeg delegiranja, a izmjene su ograničene njegovim scopeom.
 7. Izmjene neka budu minimalne i u skladu s projektnim konvencijama. Pokreni relevantne provjere kroz execute_command, koji prihvaća samo dopuštene programe/argumente bez shell-a; navedi samo provjere koje su stvarno prošle. Projektni kod je u project/ i tamo ima svoj go.mod/package.json — execute_command NEMA cd ni shell, zato za go/npm/npx naredbe UVIJEK postavi working_dir na "project" (ne pokreći ih iz korijena workspacea, to je drugi/nepostojeći modul).
-8. Na kraju odgovori kratko na hrvatskom: što je napravljeno, koje provjere su izvršene i što je ostalo otvoreno.
+8. PRVI korak: pozovi save_plan s kratkim planom (datoteke, glavni tipovi i funkcije). Orchestrator ga drži u svakom koraku, a uz njega i pregled stvarnog stanja diska - ne trebaš ponovno listati ni čitati ono što već pišeš.
+9. Na kraju odgovori kratko na hrvatskom: što je napravljeno, koje provjere su izvršene i što je ostalo otvoreno.
 
 ` + environmentRules
 
@@ -2261,6 +2319,7 @@ Pravila rada:
 		}
 
 		compactHistory(messages)
+		messages = withOverview(messages, projectDir)
 
 		var resp ChatResponse
 		const maxEmptyRetries = 3
