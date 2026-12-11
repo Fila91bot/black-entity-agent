@@ -72,13 +72,11 @@ func TestListFilesSkipsNodeModules(t *testing.T) {
 	os.MkdirAll("workspace/project/node_modules/pkg", 0o755)
 	os.WriteFile("workspace/project/node_modules/pkg/index.js", []byte("x"), 0o644)
 	os.WriteFile("workspace/project/main.go", []byte("x"), 0o644)
-	os.MkdirAll("workspace/.skills/a", 0o755)
-	os.WriteFile("workspace/.skills/a/SKILL.md", []byte("x"), 0o644)
-	out, err := listWorkspaceTree()
+	out, err := listProjectTree()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(out, "index.js") || !strings.Contains(out, "node_modules/ (sadržaj preskočen)") || !strings.Contains(out, "project/main.go") || !strings.Contains(out, ".skills/a/SKILL.md") {
+	if strings.Contains(out, "index.js") || !strings.Contains(out, "node_modules/ (sadržaj preskočen)") || !strings.Contains(out, "main.go") || strings.Contains(out, "project/") {
 		t.Fatalf("unexpected:\n%s", out)
 	}
 }

@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -404,15 +405,47 @@ func safeWorkspacePath(relPath string) (string, error) {
 	targetAbs = resolved
 
 	if targetAbs != baseAbs && !strings.HasPrefix(targetAbs, baseAbs+string(os.PathSeparator)) {
-		return "", fmt.Errorf("putanja izlazi iz workspacea: %s", relPath)
+		return "", fmt.Errorf("putanja izlazi iz project/: %s", relPath)
 	}
 	return targetAbs, nil
 }
 
+// projectSubdir je jedina radna ploha agenta: sve putanje alata su relativne
+// na workspace/project/.
+const projectSubdir = "project"
+
+// stripProjectPrefix normalizira putanju iz alata: "./main.go", "main.go" i
+// (iz navike) "project/main.go" znače isto - datoteku main.go u project/.
+func stripProjectPrefix(rel string) string {
+	p := filepath.ToSlash(strings.TrimSpace(rel))
+	p = strings.TrimPrefix(p, "./")
+	if p == projectSubdir {
+		return "."
+	}
+	return strings.TrimPrefix(p, projectSubdir+"/")
+}
+
+// safeProjectPath razrješava putanju iz alata unutar project/. Putanja izvan
+// project/ (..) se odbija, a symlinkovi ne smiju izaći iz workspacea.
+func safeProjectPath(relPath string) (string, error) {
+	p := stripProjectPrefix(relPath)
+	if filepath.IsAbs(p) {
+		return "", fmt.Errorf("apsolutne putanje nisu dozvoljene: %s (koristi putanju relativnu na project/, npr. main.go)", relPath)
+	}
+	for _, part := range strings.Split(filepath.ToSlash(filepath.Clean(p)), "/") {
+		if part == ".." {
+			return "", fmt.Errorf("putanja izlazi iz project/: %s (sve putanje su relativne na project/, npr. main.go ili internal/x/y.go)", relPath)
+		}
+	}
+	return safeWorkspacePath(filepath.Join(projectSubdir, p))
+}
+
 const maxListFilesItems = 300
 
-func listWorkspaceTree() (string, error) {
-	baseAbs, err := filepath.Abs(workspaceDir)
+// listProjectTree ispisuje sadržaj project/ (putanje relativne na project/,
+// točno onako kako ih treba upisati u alate).
+func listProjectTree() (string, error) {
+	baseAbs, err := filepath.Abs(filepath.Join(workspaceDir, projectSubdir))
 	if err != nil {
 		return "", err
 	}
@@ -432,7 +465,7 @@ func listWorkspaceTree() (string, error) {
 		if d.IsDir() {
 			// node_modules, .git, build mape i sl. imaju tisuće datoteka koje
 			// modelu ništa ne znače, a pune mu razgovor - samo ih navedi.
-			if skipDirName(d.Name()) && d.Name() != ".skills" && d.Name() != ".orchestrator" {
+			if skipDirName(d.Name()) {
 				items = append(items, rel+"/ (sadržaj preskočen)")
 				return filepath.SkipDir
 			}
@@ -446,7 +479,7 @@ func listWorkspaceTree() (string, error) {
 		return "", err
 	}
 	if len(items) == 0 {
-		return "(workspace je prazan)", nil
+		return "(project/ je prazan)", nil
 	}
 	if len(items) > maxListFilesItems {
 		extra := len(items) - maxListFilesItems
@@ -461,20 +494,28 @@ type executeCommandArgs struct {
 	WorkingDir string   `json:"working_dir"`
 }
 
-// resolveWorkingDir validira working_dir za execute_command. Prazno ili "."
-// znači korijen workspacea; svaka druga vrijednost mora biti postojeća mapa
-// unutar workspacea (ista sigurnosna logika kao safeWorkspacePath, ali ovdje
-// je dozvoljen i sam korijen, i cilj mora biti mapa koja već postoji).
-func resolveWorkingDir(relPath string) (string, error) {
-	baseAbs, err := filepath.Abs(workspaceDir)
+// projectBaseAbs vraća apsolutnu putanju mape project/ (symlinkovi razriješeni).
+func projectBaseAbs() (string, error) {
+	baseAbs, err := filepath.Abs(filepath.Join(workspaceDir, projectSubdir))
 	if err != nil {
 		return "", err
 	}
 	if resolved, err := filepath.EvalSymlinks(baseAbs); err == nil {
 		baseAbs = resolved
 	}
+	return baseAbs, nil
+}
 
-	cleaned := filepath.Clean(relPath)
+// resolveWorkingDir validira working_dir za execute_command. Sve se događa
+// unutar project/: prazno ili "." znači korijen project/, a svaka druga
+// vrijednost mora biti postojeća mapa unutar njega.
+func resolveWorkingDir(relPath string) (string, error) {
+	baseAbs, err := projectBaseAbs()
+	if err != nil {
+		return "", err
+	}
+
+	cleaned := filepath.Clean(stripProjectPrefix(relPath))
 	if cleaned == "" || cleaned == "." {
 		return baseAbs, nil
 	}
@@ -483,7 +524,7 @@ func resolveWorkingDir(relPath string) (string, error) {
 	}
 	for _, part := range strings.Split(filepath.ToSlash(cleaned), "/") {
 		if part == ".." {
-			return "", fmt.Errorf("putanja izlazi iz workspacea: %s", relPath)
+			return "", fmt.Errorf("putanja izlazi iz project/: %s", relPath)
 		}
 	}
 
@@ -495,7 +536,7 @@ func resolveWorkingDir(relPath string) (string, error) {
 	targetAbs = resolved
 
 	if targetAbs != baseAbs && !strings.HasPrefix(targetAbs, baseAbs+string(os.PathSeparator)) {
-		return "", fmt.Errorf("putanja izlazi iz workspacea: %s", relPath)
+		return "", fmt.Errorf("putanja izlazi iz project/: %s", relPath)
 	}
 	info, err := os.Stat(targetAbs)
 	if err != nil {
@@ -765,119 +806,122 @@ func truncateCommandOutput(content string, headLines, tailLines int) string {
 }
 
 func isCommandAllowed(args executeCommandArgs) bool {
+	return commandRejection(args) == ""
+}
+
+const allowedCommandsHint = "Dopušteno: go (build, test, vet, fmt, list, mod tidy|download|verify), gofmt (-l, -d, .), npm (install, ci, run, test, list...), npx (next, tsc, jest, playwright, eslint, prettier), mkdir -p, ls, cat, grep, wc, find, echo. Vlastiti program smije se pokrenuti samo s jednim argumentom: --help, -h, --version ili -v."
+
+const behaviourTestHint = " Ponašanje programa provjeri testom: napiši go test koji poziva funkcije programa, a datoteke i mape za test stvori u t.TempDir()."
+
+// commandRejection vraća "" ako je naredba dopuštena, inače TOČAN razlog
+// odbijanja (to ide izravno modelu, da ne mora nagađati što je krivo).
+func commandRejection(args executeCommandArgs) string {
 	switch args.Program {
 	case "go":
 		if len(args.Args) == 0 {
-			return false
+			return "'go' bez podnaredbe nije dopušteno. Dopuštene podnaredbe: build, test, vet, fmt, list, mod tidy|download|verify."
 		}
 		switch args.Args[0] {
 		case "test", "build", "vet", "fmt":
 		case "list":
 			// Čisto čitanje (ne mijenja ništa na disku ni u modulu) - modelu
 			// treba da provjeri koje verzije paketa STVARNO postoje prije
-			// nego ih upiše u go.mod (vidjeli smo uživo da pogađanje verzije
-			// bez ovoga zna potrošiti nekoliko koraka na "unknown revision").
+			// nego ih upiše u go.mod.
 		case "mod":
-			// go mod tidy/download popravljaju go.sum za vanjske pakete - bez
-			// ovoga nijedan projekt s ne-stdlib ovisnostima nema legalan način
-			// proći go build/test (sandbox ima izlazni pristup proxy.golang.org,
-			// potvrđeno ručno prije ovog dodatka).
+			// go mod tidy/download popravljaju go.sum za vanjske pakete.
 			if len(args.Args) < 2 {
-				return false
+				return "'go mod' traži podnaredbu: tidy, download ili verify."
 			}
 			switch args.Args[1] {
 			case "tidy", "download", "verify":
 			default:
-				return false
+				return fmt.Sprintf("'go mod %s' nije dopušteno. Dopušteno: go mod tidy, download, verify.", args.Args[1])
 			}
+		case "run":
+			return "'go run' nije dopušteno (program se ne pokreće ručno)." + behaviourTestHint
 		default:
-			return false
+			return fmt.Sprintf("'go %s' nije dopušteno. Dopušteno: go build, test, vet, fmt, list, mod tidy|download|verify.", args.Args[0])
 		}
 		for _, arg := range args.Args[1:] {
 			if isBlockedGoFlag(arg) {
-				return false
+				return fmt.Sprintf("go zastavica %q je zabranjena.", arg)
 			}
 		}
 	case "gofmt":
 		for _, arg := range args.Args {
 			if arg != "-l" && arg != "-d" && arg != "." {
-				return false
+				return fmt.Sprintf("gofmt argument %q nije dopušten (samo -l, -d i .). Formatiranje ionako radi orchestrator na kraju.", arg)
 			}
 		}
 	case "npm":
 		if len(args.Args) == 0 {
-			return false
+			return "'npm' bez podnaredbe nije dopušteno. Dopušteno: install, ci, run, run-script, test, list, ls, outdated, audit, view, --version."
 		}
 		switch args.Args[0] {
 		case "install", "ci", "run", "run-script", "test", "list", "ls", "outdated", "audit", "view", "--version":
 		default:
-			return false
+			return fmt.Sprintf("'npm %s' nije dopušteno. Dopušteno: install, ci, run, run-script, test, list, ls, outdated, audit, view, --version.", args.Args[0])
 		}
 		for _, arg := range args.Args[1:] {
 			if isBlockedNpmFlag(arg) {
-				return false
+				return fmt.Sprintf("npm zastavica %q je zabranjena.", arg)
 			}
 		}
 	case "npx":
 		if len(args.Args) == 0 {
-			return false
+			return "'npx' bez podnaredbe nije dopušteno. Dopušteno: next, tsc, jest, playwright, eslint, prettier, --version."
 		}
 		switch args.Args[0] {
 		case "next", "tsc", "jest", "playwright", "eslint", "prettier", "--version":
 		default:
-			return false
+			return fmt.Sprintf("'npx %s' nije dopušteno. Dopušteno: next, tsc, jest, playwright, eslint, prettier, --version.", args.Args[0])
 		}
 	case "mkdir":
 		if len(args.Args) == 0 {
-			return false
+			return "mkdir traži barem jednu mapu (mkdir -p mapa)."
 		}
 		for _, arg := range args.Args {
 			if strings.HasPrefix(arg, "-") && arg != "-p" {
-				return false
+				return fmt.Sprintf("mkdir zastavica %q nije dopuštena (samo -p). Napomena: write_file sam stvara potrebne mape.", arg)
 			}
 		}
 	case "ls", "cat", "grep", "wc", "find", "echo":
 	default:
-		// Agent zna sam izgraditi vlastiti CLI (go build -o X) ali ga prije
-		// ovoga nikad nije mogao i POKRENUTI - "provjera" je bila samo
-		// uspješan build, ne stvarno izvršavanje. Dopuštamo TOČNO jedan
-		// siguran smoke-test poziv vlastitog binary-ja: samo
-		// --help/-h/--version/-v, ništa drugo (ni prazno, ni bilo koji drugi
-		// argument) - dovoljno da se vidi starta li program uopće i ne
-		// panic-a odmah, a nedovoljno da stvarno nešto obriše/promijeni.
+		// Jedini dopušteni "vlastiti program" je relativna putanja s "/" (npr.
+		// ./app), i to samo s jednim smoke-test argumentom.
 		if !isSelfBuiltBinaryProgram(args.Program) {
-			return false
+			return fmt.Sprintf("program %q nije dopušten. %s", args.Program, allowedCommandsHint)
 		}
 		if len(args.Args) != 1 {
-			return false
+			return fmt.Sprintf("Vlastiti program (%s) smije se pokrenuti SAMO s jednim argumentom: --help, -h, --version ili -v; broj dobivenih argumenata: %d.%s", args.Program, len(args.Args), behaviourTestHint)
 		}
 		switch args.Args[0] {
 		case "--help", "-h", "--version", "-v":
 		default:
-			return false
+			return fmt.Sprintf("Vlastiti program (%s) smije se pokrenuti SAMO s --help, -h, --version ili -v, ne s %q.%s", args.Program, args.Args[0], behaviourTestHint)
 		}
 	}
 
 	for _, arg := range args.Args {
 		if strings.ContainsAny(arg, ";&|`$><\n\r") {
-			return false
+			return fmt.Sprintf("argument %q sadrži znak koji nije dopušten (; & | ` $ > <) - execute_command nije shell, svaka naredba ide zasebnim pozivom.", arg)
 		}
 		if filepath.IsAbs(arg) {
-			return false
+			return fmt.Sprintf("apsolutna putanja %q nije dopuštena; koristi putanje relativne na project/.", arg)
 		}
 		for _, part := range strings.Split(filepath.ToSlash(arg), "/") {
 			if part == ".." {
-				return false
+				return fmt.Sprintf("putanja %q izlazi iz project/ (..) - nije dopušteno.", arg)
 			}
 		}
 		if args.Program == "find" {
 			switch arg {
 			case "-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprintf", "-fprint0", "-fls", "-L", "-H", "-follow":
-				return false
+				return fmt.Sprintf("find zastavica %q nije dopuštena.", arg)
 			}
 		}
 	}
-	return true
+	return ""
 }
 
 func runCommandTool(rawArgs string) string {
@@ -885,8 +929,8 @@ func runCommandTool(rawArgs string) string {
 	if err := json.Unmarshal([]byte(rawArgs), &args); err != nil {
 		return "Greška parsiranja argumenata alata: " + err.Error()
 	}
-	if !isCommandAllowed(args) {
-		return fmt.Sprintf("Greška: naredba nije dozvoljena (%s %s); koristi dopušteni program i argumente kao odvojena polja.", args.Program, strings.Join(args.Args, " "))
+	if reason := commandRejection(args); reason != "" {
+		return fmt.Sprintf("Greška: naredba odbijena (%s %s). Razlog: %s", args.Program, strings.Join(args.Args, " "), reason)
 	}
 	workAbs, err := resolveWorkingDir(args.WorkingDir)
 	if err != nil {
@@ -902,23 +946,20 @@ func runCommandTool(rawArgs string) string {
 		// Dodatno provjeravamo da razriješena putanja stvarno ostaje unutar
 		// workspacea (ne izlazi kroz symlink) i da je regularna izvršna
 		// datoteka, ne mapa i ne nešto izvan sandboxa.
-		baseAbs, err := filepath.Abs(workspaceDir)
+		baseAbs, err := projectBaseAbs()
 		if err != nil {
-			return "Greška workspacea: " + err.Error()
+			return "Greška project/: " + err.Error()
 		}
-		if resolved, err := filepath.EvalSymlinks(baseAbs); err == nil {
-			baseAbs = resolved
-		}
-		abs := filepath.Join(workAbs, filepath.Clean(program))
+		abs := filepath.Join(workAbs, filepath.Clean(stripProjectPrefix(program)))
 		if resolved, err := filepath.EvalSymlinks(abs); err == nil {
 			abs = resolved
 		}
 		if abs != baseAbs && !strings.HasPrefix(abs, baseAbs+string(os.PathSeparator)) {
-			return "Greška: putanja programa izlazi iz workspacea."
+			return "Greška: putanja programa izlazi iz project/."
 		}
 		info, err := os.Stat(abs)
 		if err != nil {
-			return "Greška: program ne postoji (" + err.Error() + ")."
+			return "Greška: program " + args.Program + " ne postoji u project/ (prvo ga izgradi: go build ./... ne stvara binarku; vlastiti program ionako smiješ pokrenuti samo s --help)."
 		}
 		if info.IsDir() || info.Mode()&0o111 == 0 {
 			return "Greška: program nije izvršna datoteka."
@@ -1154,84 +1195,65 @@ func searchWebTool(rawArgs string) string {
 	return formatTavilyResults(data)
 }
 
-func listSkills() (string, error) {
-	root, err := safeWorkspacePath(".skills")
-	if err != nil {
-		return "", err
-	}
-	entries, err := os.ReadDir(root)
+// fileOpError vraća grešku operacije nad datotekom BEZ apsolutne putanje
+// servera i s jasnim uputama kad datoteka ne postoji.
+func fileOpError(op, path string, err error) string {
 	if os.IsNotExist(err) {
-		return "(nema instaliranih skillova; očekivani format je .skills/<ime>/SKILL.md)", nil
+		return fmt.Sprintf("Greška %s: datoteka %q ne postoji u project/. Putanje su relativne na project/ (npr. main.go, internal/x/y.go) - provjeri točan naziv u PREGLEDU PROJEKTA.", op, path)
 	}
-	if err != nil {
-		return "", err
+	if errors.Is(err, syscall.EISDIR) {
+		return fmt.Sprintf("Greška %s: %q je mapa, a ne datoteka.", op, path)
 	}
-	var lines []string
-	for _, entry := range entries {
-		if !entry.IsDir() {
-			continue
-		}
-		skillPath := filepath.Join(root, entry.Name(), "SKILL.md")
-		data, err := os.ReadFile(skillPath)
-		if err != nil {
-			continue
-		}
-		desc := extractDescription(string(data))
-		if desc != "" {
-			lines = append(lines, entry.Name()+" — "+desc)
-		} else {
-			lines = append(lines, entry.Name())
-		}
-	}
-	sort.Strings(lines)
-	if len(lines) == 0 {
-		return "(nema instaliranih skillova; očekivani format je .skills/<ime>/SKILL.md)", nil
-	}
-	return strings.Join(lines, "\n"), nil
+	return fmt.Sprintf("Greška %s %s: %v", op, path, err)
 }
 
-func extractDescription(content string) string {
+// describeNoMatch objašnjava zašto replace_in_file nije našao old_text i
+// pokazuje STVARNI sadržaj datoteke oko najbliže sličnog retka, da model
+// može napisati točan old_text (ili ga uopće ne treba pogađati).
+func describeNoMatch(path, content, oldText string) string {
 	lines := strings.Split(content, "\n")
-	if len(lines) == 0 || strings.TrimSpace(lines[0]) != "---" {
-		return ""
-	}
-	var desc strings.Builder
-	inDesc := false
-	for i := 1; i < len(lines); i++ {
-		line := lines[i]
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "---" {
-			break
-		}
-		if strings.HasPrefix(trimmed, "description:") {
-			desc.WriteString(strings.TrimSpace(strings.TrimPrefix(trimmed, "description:")))
-			inDesc = true
+	var b strings.Builder
+	fmt.Fprintf(&b, "Greška: old_text nije pronađen u %s (datoteka ima %d redaka). old_text mora biti TOČAN odlomak datoteke, znak po znak (uvlake u Go-u su TABOVI, ne razmaci).", path, len(lines))
+
+	// traži redak koji liči na neki redak iz old_text (usporedba bez razmaka)
+	norm := func(x string) string { return strings.Join(strings.Fields(x), " ") }
+	match := -1
+	for _, ol := range strings.Split(oldText, "\n") {
+		key := norm(ol)
+		if len(key) < 4 {
 			continue
 		}
-		if inDesc {
-			if strings.HasPrefix(line, "  ") || strings.HasPrefix(line, "\t") {
-				desc.WriteString(" " + trimmed)
-			} else {
-				inDesc = false
+		for i, l := range lines {
+			if norm(l) == key {
+				match = i
+				break
 			}
 		}
+		if match >= 0 {
+			break
+		}
 	}
-	return strings.TrimSpace(desc.String())
-}
-
-func readSkill(name string) (string, error) {
-	if name == "" || filepath.Base(name) != name || name == "." || name == ".." {
-		return "", fmt.Errorf("neispravno ime skilla")
+	from, to := 0, len(lines)
+	if match >= 0 {
+		from, to = match-3, match+9
+		fmt.Fprintf(&b, "\nNajsličniji redak je na %d. retku; stvarni sadržaj oko njega:", match+1)
+	} else {
+		to = 40
+		fmt.Fprintf(&b, "\nNijedan redak iz old_text ne postoji u datoteci. Početak stvarnog sadržaja:")
 	}
-	p, err := safeWorkspacePath(filepath.Join(".skills", name, "SKILL.md"))
-	if err != nil {
-		return "", err
+	if from < 0 {
+		from = 0
 	}
-	data, err := os.ReadFile(p)
-	if err != nil {
-		return "", err
+	if to > len(lines) {
+		to = len(lines)
 	}
-	return paginateContent(string(data), map[string]string{}, 400), nil
+	var snippet strings.Builder
+	for i := from; i < to; i++ {
+		fmt.Fprintf(&snippet, "\n%4d| %s", i+1, strings.ReplaceAll(lines[i], "\t", "\\t"))
+	}
+	b.WriteString(truncateUTF8(snippet.String(), 1800))
+	b.WriteString("\n(\\t označava TAB.) Alternativa: read_file pa prepiši datoteku cijelu s write_file.")
+	return b.String()
 }
 
 func paginateContent(content string, args map[string]string, defaultLimit int) string {
@@ -1318,40 +1340,26 @@ func runTool(name string, rawArgs string) string {
 	case "save_plan":
 		return savePlanTool(args)
 
-	case "list_skills":
-		out, err := listSkills()
-		if err != nil {
-			return "Greška pri listanju skillova: " + err.Error()
-		}
-		return out
-
-	case "read_skill":
-		content, err := readSkill(args["name"])
-		if err != nil {
-			return "Greška čitanja skilla: " + err.Error()
-		}
-		return content
-
 	case "list_files":
-		out, err := listWorkspaceTree()
+		out, err := listProjectTree()
 		if err != nil {
 			return "Greška pri listanju: " + err.Error()
 		}
 		return out
 
 	case "read_file":
-		p, err := safeWorkspacePath(args["path"])
+		p, err := safeProjectPath(args["path"])
 		if err != nil {
 			return "Greška putanje: " + err.Error()
 		}
 		data, err := os.ReadFile(p)
 		if err != nil {
-			return "Greška čitanja: " + err.Error()
+			return fileOpError("čitanja", args["path"], err)
 		}
 		return paginateContent(string(data), args, 500)
 
 	case "write_file":
-		p, err := safeWorkspacePath(args["path"])
+		p, err := safeProjectPath(args["path"])
 		if err != nil {
 			return "Greška putanje: " + err.Error()
 		}
@@ -1364,7 +1372,7 @@ func runTool(name string, rawArgs string) string {
 		return "Zapisano u " + args["path"]
 
 	case "append_file":
-		p, err := safeWorkspacePath(args["path"])
+		p, err := safeProjectPath(args["path"])
 		if err != nil {
 			return "Greška putanje: " + err.Error()
 		}
@@ -1382,7 +1390,7 @@ func runTool(name string, rawArgs string) string {
 		return "Dopisano u " + args["path"]
 
 	case "replace_in_file":
-		p, err := safeWorkspacePath(args["path"])
+		p, err := safeProjectPath(args["path"])
 		if err != nil {
 			return "Greška putanje: " + err.Error()
 		}
@@ -1392,12 +1400,12 @@ func runTool(name string, rawArgs string) string {
 		}
 		data, err := os.ReadFile(p)
 		if err != nil {
-			return "Greška čitanja: " + err.Error()
+			return fileOpError("čitanja", args["path"], err)
 		}
 		content := string(data)
 		count := strings.Count(content, oldText)
 		if count == 0 {
-			return "Greška: old_text nije pronađen u " + args["path"]
+			return describeNoMatch(args["path"], content, oldText)
 		}
 		if count > 1 {
 			return fmt.Sprintf("Greška: old_text se pojavljuje %d puta u %s; daj precizniji blok.", count, args["path"])
@@ -1409,14 +1417,17 @@ func runTool(name string, rawArgs string) string {
 		return "Ažurirano u " + args["path"]
 
 	case "delete_file":
-		p, err := safeWorkspacePath(args["path"])
+		p, err := safeProjectPath(args["path"])
 		if err != nil {
 			return "Greška putanje: " + err.Error()
 		}
 		if err := os.Remove(p); err != nil {
-			return "Greška brisanja: " + err.Error()
+			return fileOpError("brisanja", args["path"], err)
 		}
 		return "Obrisano " + args["path"]
+
+	case "abort_task":
+		return "Greška: abort_task je dostupan samo glavnom agentu."
 
 	default:
 		return "Nepoznat alat: " + name
@@ -1494,33 +1505,8 @@ func toolsSchema() []ToolDef {
 		{
 			Type: "function",
 			Function: ToolFunctionDef{
-				Name:        "list_skills",
-				Description: "Prikazuje dostupne skillove iz .skills/<ime>/SKILL.md unutar workspacea.",
-				Parameters: map[string]any{
-					"type":       "object",
-					"properties": map[string]any{},
-				},
-			},
-		},
-		{
-			Type: "function",
-			Function: ToolFunctionDef{
-				Name:        "read_skill",
-				Description: "Učitava sadržaj odabranog workspace skilla.",
-				Parameters: map[string]any{
-					"type": "object",
-					"properties": map[string]any{
-						"name": map[string]any{"type": "string", "description": "Ime skill direktorija iz list_skills"},
-					},
-					"required": []string{"name"},
-				},
-			},
-		},
-		{
-			Type: "function",
-			Function: ToolFunctionDef{
 				Name:        "list_files",
-				Description: "Ispisuje sve datoteke i mape unutar ./workspace.",
+				Description: "Ispisuje datoteke i mape u project/ (putanje relativne na project/, točno onako kako ih upisuješ u ostale alate).",
 				Parameters: map[string]any{
 					"type":       "object",
 					"properties": map[string]any{},
@@ -1531,11 +1517,11 @@ func toolsSchema() []ToolDef {
 			Type: "function",
 			Function: ToolFunctionDef{
 				Name:        "read_file",
-				Description: "Čita sadržaj datoteke unutar ./workspace (najviše 500 redaka odjednom; za nastavak pošalji offset).",
+				Description: "Čita sadržaj datoteke unutar project/ (najviše 500 redaka odjednom; za nastavak pošalji offset).",
 				Parameters: map[string]any{
 					"type": "object",
 					"properties": map[string]any{
-						"path":   map[string]any{"type": "string", "description": "Relativna putanja unutar ./workspace"},
+						"path":   map[string]any{"type": "string", "description": "Putanja relativna na project/, npr. main.go ili internal/x/y.go"},
 						"offset": map[string]any{"type": "integer", "description": "Od kojeg retka čitati (0 = početak)"},
 						"limit":  map[string]any{"type": "integer", "description": "Koliko redaka vratiti (zadano 500)"},
 					},
@@ -1547,11 +1533,11 @@ func toolsSchema() []ToolDef {
 			Type: "function",
 			Function: ToolFunctionDef{
 				Name:        "write_file",
-				Description: "Piše (ili prepisuje) puni sadržaj datoteke unutar ./workspace.",
+				Description: "Piše (ili prepisuje) puni sadržaj datoteke unutar project/.",
 				Parameters: map[string]any{
 					"type": "object",
 					"properties": map[string]any{
-						"path":    map[string]any{"type": "string", "description": "Relativna putanja unutar ./workspace"},
+						"path":    map[string]any{"type": "string", "description": "Putanja relativna na project/, npr. main.go ili internal/x/y.go"},
 						"content": map[string]any{"type": "string", "description": "Puni tekstualni sadržaj datoteke"},
 					},
 					"required": []string{"path", "content"},
@@ -1562,11 +1548,11 @@ func toolsSchema() []ToolDef {
 			Type: "function",
 			Function: ToolFunctionDef{
 				Name:        "append_file",
-				Description: "Dodaje tekst na kraj datoteke unutar ./workspace.",
+				Description: "Dodaje tekst na kraj datoteke unutar project/.",
 				Parameters: map[string]any{
 					"type": "object",
 					"properties": map[string]any{
-						"path":    map[string]any{"type": "string", "description": "Relativna putanja unutar ./workspace"},
+						"path":    map[string]any{"type": "string", "description": "Putanja relativna na project/, npr. main.go ili internal/x/y.go"},
 						"content": map[string]any{"type": "string", "description": "Tekst koji se dodaje na kraj"},
 					},
 					"required": []string{"path", "content"},
@@ -1577,11 +1563,11 @@ func toolsSchema() []ToolDef {
 			Type: "function",
 			Function: ToolFunctionDef{
 				Name:        "replace_in_file",
-				Description: "Zamjenjuje točno jedan jedinstveni postojeći tekstualni blok u datoteci unutar ./workspace.",
+				Description: "Zamjenjuje točno jedan jedinstveni postojeći tekstualni blok u datoteci unutar project/.",
 				Parameters: map[string]any{
 					"type": "object",
 					"properties": map[string]any{
-						"path":     map[string]any{"type": "string", "description": "Relativna putanja unutar ./workspace"},
+						"path":     map[string]any{"type": "string", "description": "Putanja relativna na project/, npr. main.go ili internal/x/y.go"},
 						"old_text": map[string]any{"type": "string", "description": "Točan postojeći blok teksta"},
 						"new_text": map[string]any{"type": "string", "description": "Novi tekst kojim se zamjenjuje"},
 					},
@@ -1593,11 +1579,11 @@ func toolsSchema() []ToolDef {
 			Type: "function",
 			Function: ToolFunctionDef{
 				Name:        "delete_file",
-				Description: "Briše datoteku unutar ./workspace.",
+				Description: "Briše datoteku unutar project/.",
 				Parameters: map[string]any{
 					"type": "object",
 					"properties": map[string]any{
-						"path": map[string]any{"type": "string", "description": "Relativna putanja unutar ./workspace"},
+						"path": map[string]any{"type": "string", "description": "Putanja relativna na project/, npr. main.go ili internal/x/y.go"},
 					},
 					"required": []string{"path"},
 				},
@@ -1607,13 +1593,13 @@ func toolsSchema() []ToolDef {
 			Type: "function",
 			Function: ToolFunctionDef{
 				Name:        "execute_command",
-				Description: "Izvršava dopušteni program unutar ./workspace bez shell-a. Dozvoljeni Go pod-pozivi su test, build, vet i fmt. Dozvoljeni npm pod-pozivi su install, ci, run, run-script, test, list, ls, outdated, audit, view, --version. Dozvoljeni npx pod-pozivi (prvi argument) su next, tsc, jest, playwright, eslint, prettier, --version. mkdir prima samo opcionalni -p flag. working_dir postavlja radnu mapu unutar workspacea (npr. 'project') — koristi ga umjesto 'cd' (cd/bash nisu dostupni); izostavljeno ili '.' znači korijen workspacea.",
+				Description: "Izvršava dopušteni program u project/ (nije shell; jedna naredba po pozivu). Go: build, test, vet, fmt, list, mod tidy|download|verify. npm: install, ci, run, run-script, test, list, ls, outdated, audit, view. npx: next, tsc, jest, playwright, eslint, prettier. Uz to mkdir -p, ls, cat, grep, wc, find, echo. Vlastiti program smije se pokrenuti SAMO s jednim argumentom: --help, -h, --version ili -v. Zabranjeno: go run, rm, cp, mv, curl, sh. Radna mapa je project/; working_dir je potreban samo za podmapu s drugim go.mod/package.json.",
 				Parameters: map[string]any{
 					"type": "object",
 					"properties": map[string]any{
 						"program":     map[string]any{"type": "string", "enum": []string{"go", "gofmt", "npm", "npx", "mkdir", "ls", "cat", "grep", "wc", "find", "echo"}},
 						"args":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-						"working_dir": map[string]any{"type": "string", "description": "Relativna mapa unutar ./workspace u kojoj se naredba izvršava, npr. 'project'. Izostavi za korijen workspacea."},
+						"working_dir": map[string]any{"type": "string", "description": "Podmapa project/ u kojoj se naredba izvršava. Izostavi za korijen project/."},
 					},
 					"required": []string{"program", "args"},
 				},
@@ -1627,9 +1613,23 @@ func toolsSchema() []ToolDef {
 				Parameters: map[string]any{
 					"type": "object",
 					"properties": map[string]any{
-						"plan": map[string]any{"type": "string", "description": "Kratki plan, najviše ~2000 znakova"},
+						"plan": map[string]any{"type": "string", "description": "Kratki plan, najviše 2500 znakova"},
 					},
 					"required": []string{"plan"},
+				},
+			},
+		},
+		{
+			Type: "function",
+			Function: ToolFunctionDef{
+				Name:        "abort_task",
+				Description: "Odmah prekida rad kad zadatak NE MOŽEŠ napraviti dobro i u cijelosti unutar preostalih koraka (ili ga ne možeš planirati). Zadatak se tada bilježi kao neuspješan i ne troši se više koraka. Koristi samo kad je to stvarno istina; poluproizvod se ne isporučuje.",
+				Parameters: map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"reason": map[string]any{"type": "string", "description": "Jasno objašnjenje zašto se zadatak ne može izvršiti u cijelosti"},
+					},
+					"required": []string{"reason"},
 				},
 			},
 		},
@@ -1654,7 +1654,7 @@ func workerToolsSchema() []ToolDef {
 	var tools []ToolDef
 	for _, tool := range toolsSchema() {
 		switch tool.Function.Name {
-		case "create_task", "update_task", "list_tasks", "delegate_task", "save_plan":
+		case "create_task", "update_task", "list_tasks", "delegate_task", "save_plan", "abort_task":
 			continue
 		default:
 			tools = append(tools, tool)
@@ -1782,7 +1782,11 @@ Postupak (slijedi ovim redom):
 
 Dostupne izmjene ograničene su scopeom, a alati će odbiti izmjene izvan njega. Ne delegiraj dalje i ne mijenjaj orkestratorsku ploču. Završni odgovor sažeto navodi izmjene, provjere i preostale rizike.
 
-` + environmentRules),
+
+
+` + toolRules + `
+
+` + codeStandard),
 		},
 		{Role: "user", Content: strPtr("Izvrši ovaj zadatak:\n" + string(taskData))},
 	}
@@ -1841,27 +1845,31 @@ func nonEmpty(s string) string {
 	return s
 }
 
-// environmentRules opisuje modelu što execute_command STVARNO dopušta (vidi
-// isCommandAllowed). Bez ovoga model troši korake na rm, go clean, go help,
-// naredbe spojene s && i ručno pokretanje vlastitog programa nad testnim
-// mapama - sve to server odbije. Ako mijenjaš isCommandAllowed, promijeni i ovo.
-const environmentRules = `PRAVILA OKRUŽENJA (strogo, server odbija sve ostalo - svaki odbijeni pokušaj je izgubljen korak):
-- execute_command NIJE shell. Svaka naredba ide zasebno: program u polje "program", argumenti u "args". Nikad ne spajaj naredbe s &&, ; ili |.
-- Dopušteni programi: go (build, test, vet, fmt, list, mod tidy|download|verify), gofmt (-l, -d, .), npm (install, ci, run, run-script, test, list, ls, outdated, audit, view), npx (next, tsc, jest, playwright, eslint, prettier), mkdir -p, ls, cat, grep, wc, find, echo.
-- NIJE dopušteno: rm, mv, cp, go clean, go run, go help, go install, curl, bash, sh, python i sve ostalo. NE pokušavaj "go run" ni pokretanje programa s drugim argumentima - uvijek će biti odbijeno.
-- Za go/npm/npx naredbe postavi working_dir na mapu modula (npr. "project").
-- Datoteke briši ISKLJUČIVO alatom delete_file (jedna datoteka po pozivu; prazne mape ne smetaju).
-- Vlastiti izgrađeni program smiješ pokrenuti samo s jednim argumentom: --help, -h, --version ili -v. Stvarno ponašanje programa provjeravaj kroz go test / npm test, ne ručnim pokretanjem.
-- Testne datoteke i mape stvaraj unutar samih testova (u Go-u t.TempDir()), nikad kao stvarne mape u project/.
-- NE gradi izvršne datoteke (go build -o ...). Za provjeru je dovoljan go build ./... . Orchestrator na kraju ionako SAM briše sve izvršne/binarne datoteke iz project/, jer korisnik dobiva samo izvorni kod.
-- Orchestrator na kraju SAM pokreće go build/vet/test i npm install/build/lint/test na cijelom project/ stablu, a Go kod SAM formatira (gofmt -w) - na formatiranje i zadnji prazan red u datoteci ne troši korake. Rezultat te provjere odlučuje je li zadatak gotov, ne tvoja tvrdnja.
-- Uz to orchestrator SAM provjerava još tri stvari (ne moraš ih ti pokretati): (1) svaki Go program (package main) izgradi izvan project/ i pokrene s --help — pad/panic znači neuspjeh; (2) svaka putanja koju README ili drugi .md spominje (npr. config.yaml.example, cmd/app, internal/x) mora stvarno postojati; (3) svaka napisana funkcija mora biti negdje pozvana iz programa — testovi se ne računaju. Zato ne piši funkcije "za kasnije": što napišeš, to i poveži, a što ne treba, ne piši.
-- Testovi su poželjni, ali NISU obavezni. Ako ih napišeš, moraju proći.
-- ISPORUKA = FUNKCIONALAN, UPOTREBLJIV PROGRAM, ne predložak ni kostur. Sitnice smiju ostati, ali svaka značajka koju program nudi mora stvarno raditi. Ne troši korake na akademsko savršenstvo. Ako nešto ne stigneš napraviti kako treba, radije to izbaci (iz koda, opcija i README-a) nego da ostaviš lažnu implementaciju.
-- STRUKTURA PROJEKTA: kad jednom odlučiš strukturu (mape, datoteke, paketi, naredbe), strogo je se drži. Mijenjaj je SAMO ako (a) nedostaje nešto neophodno za korisnikov zadatak ili (b) otkriješ jednostavniji/ispravniji način. Prije SVAKE takve izmjene pogledaj "[preostalo koraka: N]" uz zadnji rezultat alata i procijeni koliko koraka izmjena traži; izvedi je samo ako i nakon nje ostaju barem 3 koraka rezerve za ispravak grešaka. Inače zadrži postojeću strukturu.
-- KORACI PRI KRAJU (glavni agent; podagent dobiva isto upozorenje kad ostane 8): kad ostane 25 koraka dobit ćeš UPOZORENJE O KORACIMA - tada procijeni koliko ti treba do kraja i, ako ne stane, hitno nađi jednostavnije rješenje koje stane, bez mijenjanja smisla i funkcionalnosti potrebne za rad. Kad ostane 15 koraka, orchestrator sam pokreće završnu provjeru; od tada samo popravljaš greške.
-- search_web: najviše 2 pretrage za istu stvar (ukupno najviše 12 po zadatku). Ako ni nakon druge nema korisnog rezultata, snađi se sa svojim znanjem - treću sličnu pretragu server odbija.
-- Razgovor se automatski skraćuje: stari izlazi alata i sadržaji koje si već zapisao mogu biti skraćeni. Ako ti treba točan sadržaj datoteke, pozovi read_file ponovno.`
+// toolRules: jedino mjesto gdje se modelu kaže što execute_command STVARNO
+// dopušta (vidi commandRejection). Ako mijenjaš commandRejection, promijeni i ovo.
+const toolRules = `NAREDBE: execute_command nije shell. Program ide u polje "program", argumenti u "args", jedna naredba po pozivu, bez &&, ; ili |. Dopušteno: go (build, test, vet, fmt, list, mod tidy|download|verify), gofmt, npm, npx (next, tsc, jest, playwright, eslint, prettier), mkdir -p, ls, cat, grep, wc, find, echo. Zabranjeno: go run, go build -o, rm, cp, mv, curl, sh. Vlastiti program smiješ pokrenuti samo s --help; ponašanje programa provjeravaš testom koji poziva njegove funkcije, s datotekama u t.TempDir(). Datoteke brišeš samo alatom delete_file.`
+
+// codeStandard je jedini "skill": kratak standard koda, ugrađen u prompt da ga
+// razgovor nikad ne skrati.
+const codeStandard = `STANDARD KODA: greške vraćaj kao error, u bibliotečnom kodu ne panikiraj i nikad ne ignoriraj error. Zatvaraj resurse (defer Close). Imena neka su konačna i jasna, bez privremenih imena i zaostalih debug ispisa. Pokrij rubne slučajeve (prazan ulaz, nil, granice). Datoteke i mape za testove stvaraj u t.TempDir(), nikad kao stvarne mape u project/.`
+
+const mainSystemPrompt = `Ti si inženjer koji gradi traženi program u mapi project/. Izvršavaj zapovijedi točno.
+
+ZAPOVIJEDI
+1. PLAN PRVI. Prvi korak je save_plan: datoteke, glavni tipovi i funkcije te procjena koraka. Imaš ih 90, a zadnjih 15 je rezerva za završnu provjeru. Plan se drži u svakom koraku.
+2. PREKINI AKO NE MOŽEŠ. Ako ne možeš napraviti dobar plan i izvršiti ga u cijelosti unutar koraka, odmah pozovi abort_task s jasnim razlogom. Prekid je ispravan ishod; poluproizvod nije.
+3. SAMO project/. Sve putanje u alatima su relativne na project/ (main.go, internal/x/y.go), a naredbe se izvršavaju u project/. Izvan njega ne postoji ništa.
+4. TOČAN OPSEG. Napravi ono što je traženo, ni manje ni više, i strukturu iz plana ne mijenjaj bez nužde. delegate_task koristi samo za jasno odvojene dijelove; inače radi sam.
+5. PIŠI CIJELO. Svaku datoteku napiši jednom, potpuno, bez TODO-a i lažnih implementacija. Svaka funkcija mora biti pozvana iz programa, svaka opcija i tvrdnja u README-u mora stvarno raditi, a sve što README spominje mora postojati. Program mora krenuti s --help bez pada.
+6. PROVJERI. Zatim redom, svaku zasebno: go build ./..., go vet ./..., go test ./... (ili npm run build, npm test). Testove piši gdje trebaju; moraju proći. Popravljaj prema stvarnom izlazu greške i ne ponavljaj naredbu koja je pala bez izmjene koda.
+7. MIJENJAJ TOČNO. Postojeći kod mijenjaš alatom replace_in_file s točnim tekstom iz datoteke (Go koristi tabove) ili ponovnim write_file. Potpise već imaš u PREGLEDU PROJEKTA; ne listaj i ne čitaj ono što pregled već pokazuje.
+8. PRETRAGA. search_web samo za API ili paket koji stvarno ne poznaješ; najviše 2 po temi i 12 ukupno.
+9. GREŠKE SE NE TOLERIRAJU. Na kraju orchestrator SAM pokreće build, vet, test, pokretanje s --help, provjeru putanja iz README-a i nekorištenih funkcija; što ne prođe, zadatak je neuspješan. Kod formatira on (gofmt). Na UPOZORENJE O KORACIMA odmah pojednostavi rješenje ili prekini s abort_task.
+10. IZVJEŠTAJ. Završi kratkim izvještajem na hrvatskom: što je napravljeno i što je provjereno.
+
+` + toolRules + `
+
+` + codeStandard
 
 // modelHTTPError je greška kad OpenRouter vrati HTTP status različit od 200.
 type modelHTTPError struct {
@@ -1972,7 +1980,7 @@ func toolNamesByID(messages []ChatMessage) map[string]string {
 
 func toolResultKeep(name string) int {
 	switch name {
-	case "list_files", "search_web", "execute_command", "list_skills", "read_skill",
+	case "list_files", "search_web", "execute_command",
 		"list_tasks", "create_task", "update_task", "delegate_task":
 		return compactVolatileKeep
 	case "read_file":
@@ -2157,6 +2165,19 @@ func abortTask(projectDir, reason string) {
 	os.Exit(1)
 }
 
+// agentAbortText je izlaz kad agent SAM prekine rad alatom abort_task.
+// Sadrži redak "Finalna verifikacija: NIJE PROŠLA" koji sučelje prepoznaje.
+func agentAbortText(rawArgs string) string {
+	reason := "(razlog nije naveden)"
+	var a struct {
+		Reason string `json:"reason"`
+	}
+	if err := json.Unmarshal([]byte(rawArgs), &a); err == nil && strings.TrimSpace(a.Reason) != "" {
+		reason = strings.TrimSpace(a.Reason)
+	}
+	return fmt.Sprintf("ZADATAK PREKINUT (agent): %s\n\n--- Finalna verifikacija: NIJE PROŠLA (agent je sam prekinuo rad jer zadatak ne može isporučiti u cijelosti) ---\n", reason)
+}
+
 // startupFail: orchestrator se nije uspio ni pokrenuti (nema ključa, ne može
 // očistiti workspace...). I tada ispisujemo redak o neuspjehu da sučelje ne
 // bi prikazalo STARI rezultat iz workspace/project kao da je novi.
@@ -2189,7 +2210,7 @@ func main() {
 		if err != nil {
 			startupFail(fmt.Sprintf("Greška čitanja workspacea: %v", err))
 		}
-		keep := map[string]bool{"project": true, ".orchestrator": true, ".skills": true, "plan.txt": true}
+		keep := map[string]bool{"project": true, ".orchestrator": true, "plan.txt": true}
 		for _, e := range entries {
 			if keep[e.Name()] {
 				continue
@@ -2216,19 +2237,7 @@ func main() {
 		startupFail(fmt.Sprintf("Greška workspace: %v", err))
 	}
 
-	systemPrompt := `Ti si tehnički orkestrator projekta čiji se sadržaj nalazi u ./workspace.
-Pravila rada:
-1. Najprije pregledaj workspace i postojeću dokumentaciju; nikad ne pretpostavljaj naziv, jezik ni arhitekturu projekta.
-2. Pozovi list_skills i pročitaj samo one skillove koji su primjenjivi na zahtjev.
-3. Razjasni cilj, postojeći kontekst i prihvatne kriterije prije promjena. Ne izmišljaj rezultate ni sadržaj datoteka. Ako nisi siguran u točan API poziv, naziv paketa ili sintaksu neke biblioteke, koristi search_web da provjeriš PRIJE pisanja koda.
-4. Za samostalan mali zadatak radi izravno. Za smisleno odvojive zadatke koristi create_task pa delegate_task; ne stvaraj zadatke samo radi forme.
-5. Svaki delegirani zadatak mora imati konkretan cilj, ulogu, uski scope kao relativne putanje/datoteke i mjerljive acceptance kriterije. Dodaj dependencies kad postoje; podagent ne smije raditi prije njihova dovršetka.
-6. Koristi list_tasks za pregled i ne označavaj zadatak dovršenim bez stvarnog rezultata. Podagent radi bez daljnjeg delegiranja, a izmjene su ograničene njegovim scopeom.
-7. Izmjene neka budu minimalne i u skladu s projektnim konvencijama. Pokreni relevantne provjere kroz execute_command, koji prihvaća samo dopuštene programe/argumente bez shell-a; navedi samo provjere koje su stvarno prošle. Projektni kod je u project/ i tamo ima svoj go.mod/package.json — execute_command NEMA cd ni shell, zato za go/npm/npx naredbe UVIJEK postavi working_dir na "project" (ne pokreći ih iz korijena workspacea, to je drugi/nepostojeći modul).
-8. PRVI korak: pozovi save_plan s kratkim planom (datoteke, glavni tipovi i funkcije). Orchestrator ga drži u svakom koraku, a uz njega i pregled stvarnog stanja diska - ne trebaš ponovno listati ni čitati ono što već pišeš.
-9. Na kraju odgovori kratko na hrvatskom: što je napravljeno, koje provjere su izvršene i što je ostalo otvoreno.
-
-` + environmentRules
+	systemPrompt := mainSystemPrompt
 
 	goal := ""
 	if len(os.Args) > 1 {
@@ -2349,6 +2358,11 @@ Pravila rada:
 				ToolCalls: msg.ToolCalls,
 			})
 			for _, tc := range msg.ToolCalls {
+				if tc.Function.Name == "abort_task" {
+					finalCleanup(projectDir)
+					fmt.Print(agentAbortText(tc.Function.Arguments))
+					os.Exit(1)
+				}
 				var res string
 				if tc.Function.Name == "delegate_task" {
 					res = executeDelegatedTask(client, apiKey, tc.Function.Arguments)

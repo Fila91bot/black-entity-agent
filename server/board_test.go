@@ -5,7 +5,6 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -103,28 +102,6 @@ func TestPathInTaskScope(t *testing.T) {
 		if got := pathInTaskScope(tt.path, tt.scope); got != tt.want {
 			t.Errorf("pathInTaskScope(%q, %v) = %t, want %t", tt.path, tt.scope, got, tt.want)
 		}
-	}
-}
-
-func TestListAndReadSkills(t *testing.T) {
-	withTempWorkspace(t)
-	skillPath := filepath.Join(workspaceDir, ".skills", "go-tests", "SKILL.md")
-	if err := os.MkdirAll(filepath.Dir(skillPath), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(skillPath, []byte("# Go tests\nRun focused tests first.\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	listed, err := listSkills()
-	if err != nil || listed != "go-tests" {
-		t.Fatalf("listSkills() = %q, %v", listed, err)
-	}
-	content, err := readSkill("go-tests")
-	if err != nil || !strings.Contains(content, "Run focused tests first.") {
-		t.Fatalf("readSkill() = %q, %v", content, err)
-	}
-	if _, err := readSkill("../outside"); err == nil {
-		t.Fatal("readSkill accepted a path traversal")
 	}
 }
 
