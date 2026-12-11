@@ -1,0 +1,20 @@
+# tajne
+.env
+.env.*
+!.env.example
+# binarke
+server/agent-orchestrator
+server/dashboard/dashboard
+# logovi, sigurnosne kopije
+*.log
+*.bak
+*.backup*
+*.stable-*
+*.stari
+*.prije-verifikacije
+# node / next
+node_modules/
+.next/
+out/
+# radni direktorij agenta
+server/workspace/

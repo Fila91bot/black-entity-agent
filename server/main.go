@@ -42,6 +42,9 @@ const (
 	finishWarningSteps = 25
 	// isto za podagente (30 koraka) - proporcionalno manje
 	workerFinishWarningSteps = 8
+	// repairStepsPerRound - dodatni koraci po krugu popravka kad se
+	// potroše svi koraci, a provjera ne prolazi.
+	repairStepsPerRound = 6
 	// maxRepairRounds - koliko puta orchestrator da modelu priliku da
 	// popravi kod nakon što je neovisna verifikacija pala, prije nego
 	// zadatak proglasi neuspjelim umjesto "gotovim".
@@ -647,9 +650,11 @@ func runVerification(projectDir string) (bool, string) {
 	var results []verifyStepResult
 	for _, root := range goRoots {
 		p := relLabel(root)
-		results = append(results, runVerificationStep(root, p+"go build ./...", "go", false, "build", "./..."))
+		// -o os.DevNull: provjera builda ne ostavlja binarku u project/
+		// (go build ./... s jednim main paketom inače zapiše izvršnu datoteku).
+		results = append(results, runVerificationStep(root, p+"go build ./...", "go", false, "build", "-o", os.DevNull, "./..."))
 		results = append(results, runVerificationStep(root, p+"go vet ./...", "go", false, "vet", "./..."))
-		results = append(results, runVerificationStep(root, p+"gofmt -l .", "gofmt", true, "-l", "."))
+		results = append(results, autoGofmtStep(root, p))
 		// go test: testovi NISU obavezni, ali ako postoje, moraju proći
 		// (bez test datoteka go test samo javi "no test files" i prođe).
 		results = append(results, runVerificationStep(root, p+"go test ./...", "go", false, "test", "./..."))
@@ -1832,7 +1837,7 @@ const environmentRules = `PRAVILA OKRUŽENJA (strogo, server odbija sve ostalo -
 - Vlastiti izgrađeni program smiješ pokrenuti samo s jednim argumentom: --help, -h, --version ili -v. Stvarno ponašanje programa provjeravaj kroz go test / npm test, ne ručnim pokretanjem.
 - Testne datoteke i mape stvaraj unutar samih testova (u Go-u t.TempDir()), nikad kao stvarne mape u project/.
 - NE gradi izvršne datoteke (go build -o ...). Za provjeru je dovoljan go build ./... . Orchestrator na kraju ionako SAM briše sve izvršne/binarne datoteke iz project/, jer korisnik dobiva samo izvorni kod.
-- Orchestrator na kraju SAM pokreće go build/vet/test, gofmt -l, npm install/build/lint/test na cijelom project/ stablu. Rezultat te provjere odlučuje je li zadatak gotov, ne tvoja tvrdnja.
+- Orchestrator na kraju SAM pokreće go build/vet/test i npm install/build/lint/test na cijelom project/ stablu, a Go kod SAM formatira (gofmt -w) - na formatiranje i zadnji prazan red u datoteci ne troši korake. Rezultat te provjere odlučuje je li zadatak gotov, ne tvoja tvrdnja.
 - Uz to orchestrator SAM provjerava još tri stvari (ne moraš ih ti pokretati): (1) svaki Go program (package main) izgradi izvan project/ i pokrene s --help — pad/panic znači neuspjeh; (2) svaka putanja koju README ili drugi .md spominje (npr. config.yaml.example, cmd/app, internal/x) mora stvarno postojati; (3) svaka napisana funkcija mora biti negdje pozvana iz programa — testovi se ne računaju. Zato ne piši funkcije "za kasnije": što napišeš, to i poveži, a što ne treba, ne piši.
 - Testovi su poželjni, ali NISU obavezni. Ako ih napišeš, moraju proći.
 - ISPORUKA = FUNKCIONALAN, UPOTREBLJIV PROGRAM, ne predložak ni kostur. Sitnice smiju ostati, ali svaka značajka koju program nudi mora stvarno raditi. Ne troši korake na akademsko savršenstvo. Ako nešto ne stigneš napraviti kako treba, radije to izbaci (iz koda, opcija i README-a) nego da ostaviš lažnu implementaciju.
@@ -2204,7 +2209,31 @@ Pravila rada:
 	checkpointDone := false
 	checkpointStep := maxSteps - verificationReserveSteps
 
-	for step := 1; step <= maxSteps; step++ {
+	// stepLimit je trenutna granica koraka. Kad se potroši, a provjera ne
+	// prolazi, model dobiva dodatnih repairStepsPerRound koraka SAMO za
+	// popravak (najviše maxRepairRounds puta ukupno, zajedno s krugovima
+	// kad model sam kaže "gotovo"). Prije je run tada samo završavao s
+	// "Dosegnut maksimalan broj koraka" bez ikakvog kruga popravka.
+	stepLimit := maxSteps
+	for step := 1; ; step++ {
+		if step > stepLimit {
+			if repairRound >= maxRepairRounds {
+				break
+			}
+			passed, report := runVerification(projectDir)
+			if passed {
+				break
+			}
+			repairRound++
+			stepLimit += repairStepsPerRound
+			fmt.Printf("[korak %d] koraci potrošeni, provjera NIJE PROŠLA - krug popravka %d/%d (+%d koraka)\n", step, repairRound, maxRepairRounds, repairStepsPerRound)
+			messages = append(messages, ChatMessage{
+				Role: "user",
+				Content: strPtr(fmt.Sprintf(
+					"KORACI SU POTROŠENI, a završna provjera NIJE PROŠLA. Dobivaš još %d koraka (krug popravka %d/%d) SAMO za popravak grešaka iz izvještaja ispod. Ništa novo ne dodaj i ne mijenjaj strukturu. Kad popraviš, odmah javi da je gotovo.\n\n%s",
+					repairStepsPerRound, repairRound, maxRepairRounds, report)),
+			})
+		}
 		if step == maxSteps-finishWarningSteps {
 			messages = append(messages, ChatMessage{Role: "user", Content: strPtr(finishWarningText(maxSteps-step, maxSteps-step-verificationReserveSteps))})
 			fmt.Printf("[korak %d] upozorenje: preostalo %d koraka\n", step, maxSteps-step)
@@ -2274,7 +2303,7 @@ Pravila rada:
 					Content:    strPtr(nonEmpty(res)),
 				})
 			}
-			addStepsLeftNote(messages, step, maxSteps, finishWarningSteps)
+			addStepsLeftNote(messages, step, stepLimit, finishWarningSteps)
 			continue
 		}
 
@@ -2339,7 +2368,7 @@ const (
 	// smokeRunTimeout - koliko dugo čekamo da program s --help završi. Ako
 	// radi dulje (npr. web server koji ignorira --help i samo se pokrene),
 	// to prihvaćamo kao "pokrenuo se i radi" i ugasimo ga.
-	smokeRunTimeout = 5 * time.Second
+	smokeRunTimeout = 3 * time.Second
 	// smokeMaxPrograms - najviše toliko main paketa po modulu pokrećemo.
 	smokeMaxPrograms = 5
 	// docScanMaxDepth - koliko duboko tražimo .md datoteke u project/.
@@ -2616,7 +2645,10 @@ func runSmokeStep(root, prefix, relDir string) verifyStepResult {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, "--help")
 	cmd.Dir = runDir
-	cmd.Env = smokeEnv()
+	// Ako program ignorira --help i pokrene server, neka (gdje čita env)
+	// sluša na slučajnom slobodnom portu samo na localhostu, da ne dira
+	// druge servise na serveru.
+	cmd.Env = append(smokeEnv(), "PORT=0", "HTTP_PORT=0", "ADDR=127.0.0.1:0", "LISTEN_ADDR=127.0.0.1:0", "HTTP_ADDR=127.0.0.1:0", "HOST=127.0.0.1")
 	cmd.WaitDelay = 2 * time.Second
 	out, runErr := cmd.CombinedOutput()
 	text := truncateCommandOutput(strings.TrimSpace(string(out)), 25, 10)
@@ -2768,6 +2800,7 @@ func checkDocPathsStep(projectDir string, roots []string) verifyStepResult {
 	rootDepth := strings.Count(filepath.Clean(projectDir), string(os.PathSeparator))
 	type missing struct{ doc, path string }
 	var missingList []missing
+	var runtimeList []missing // datoteke koje program sam stvara (samo upozorenje)
 	checked := 0
 	// sva imena datoteka i mapa u projektu (za gola imena poput main.go)
 	allNames := map[string]bool{}
@@ -2806,21 +2839,30 @@ func checkDocPathsStep(projectDir string, roots []string) verifyStepResult {
 		for _, tok := range docPathCandidates(string(data)) {
 			checked++
 			if !docPathExists(tok, bases, allNames) {
-				missingList = append(missingList, missing{filepath.ToSlash(relDoc), tok})
+				m := missing{filepath.ToSlash(relDoc), tok}
+				if createdAtRuntime(string(data), tok) {
+					runtimeList = append(runtimeList, m)
+				} else {
+					missingList = append(missingList, m)
+				}
 			}
 		}
 		return nil
 	})
-	if len(missingList) == 0 {
-		return verifyStepResult{Passed: true, Output: fmt.Sprintf("--- %s (OK) ---\nProvjereno putanja: %d, sve postoje.", label, checked)}
-	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "--- %s (FAIL) ---\nDokumentacija spominje datoteke/mape koje NE postoje u project/:\n", label)
-	for _, m := range missingList {
-		fmt.Fprintf(&b, "  - %s (spominje %s)\n", m.path, m.doc)
+	if len(missingList) == 0 {
+		fmt.Fprintf(&b, "--- %s (OK) ---\nProvjereno putanja: %d, sve postoje.", label, checked)
+	} else {
+		fmt.Fprintf(&b, "--- %s (FAIL) ---\nDokumentacija spominje datoteke/mape koje NE postoje u project/:\n", label)
+		for _, m := range missingList {
+			fmt.Fprintf(&b, "  - %s (spominje %s)\n", m.path, m.doc)
+		}
+		b.WriteString("Za svaku: ili stvori tu datoteku/mapu (ako je stvarno dio projekta), ili ispravi dokumentaciju da piše pravu putanju.")
 	}
-	b.WriteString("Za svaku: ili stvori tu datoteku/mapu (ako je stvarno dio projekta), ili ispravi dokumentaciju da piše pravu putanju.")
-	return verifyStepResult{Passed: false, Output: b.String()}
+	for _, m := range runtimeList {
+		fmt.Fprintf(&b, "\nUPOZORENJE (ne ruši provjeru): %s ne postoji, ali %s kaže da je program stvara sam ili je to podatkovna datoteka — u redu.", m.path, m.doc)
+	}
+	return verifyStepResult{Passed: len(missingList) == 0, Output: b.String()}
 }
 
 // extraGoChecks pokreće provjeru pokretanja programa i nekorištenih funkcija
@@ -2875,4 +2917,60 @@ func finishWarningText(left, workLeft int) string {
 2. Ako ti treba više nego što imaš, HITNO promijeni pristup: nađi jednostavnije rješenje koje stane u preostale korake - ali NE mijenjaj smisao zadatka ni funkcionalnost potrebnu za rad (npr. spoji datoteke, izbaci nebitne dodatke, pojednostavi implementaciju, ali zadrži sve što korisnik treba).
 3. Od sada ne dodaj ništa novo što nije neophodno, i ne mijenjaj strukturu projekta.
 U jednoj rečenici napiši svoju procjenu i plan, pa nastavi raditi.`, left, workLeft)
+}
+
+// autoGofmtStep: orchestrator SAM formatira Go kod (gofmt -w) umjesto da
+// model troši korake na razmake ili zadnji prazan red u datoteci. Prije je
+// "gofmt -l" ispisivao datoteke, a korak je svejedno pisao (OK) jer gofmt
+// vraća izlazni kod 0 — model je to vidio i trošio korake na popravak.
+func autoGofmtStep(root, prefix string) verifyStepResult {
+	label := prefix + "gofmt"
+	ctx, cancel := context.WithTimeout(context.Background(), verificationStepTimeout)
+	defer cancel()
+	list := exec.CommandContext(ctx, "gofmt", "-l", ".")
+	list.Dir = root
+	out, err := list.CombinedOutput()
+	files := strings.Fields(strings.TrimSpace(string(out)))
+	if err != nil {
+		// sintaksna greška — go build je već prijavljuje, ovdje samo bilježimo
+		return verifyStepResult{Passed: true, Soft: true, Output: fmt.Sprintf("--- %s (PRESKOČENO) ---\n%s", label, truncateCommandOutput(strings.TrimSpace(string(out)), 10, 3))}
+	}
+	if len(files) == 0 {
+		return verifyStepResult{Passed: true, Soft: true, Output: fmt.Sprintf("--- %s (OK) ---", label)}
+	}
+	fix := exec.CommandContext(ctx, "gofmt", append([]string{"-w"}, files...)...)
+	fix.Dir = root
+	if out, err := fix.CombinedOutput(); err != nil {
+		return verifyStepResult{Passed: true, Soft: true, Output: fmt.Sprintf("--- %s (UPOZORENJE) ---\nAutomatsko formatiranje nije uspjelo: %s", label, strings.TrimSpace(string(out)))}
+	}
+	return verifyStepResult{Passed: true, Soft: true, Output: fmt.Sprintf("--- %s (OK) ---\nOrchestrator je sam formatirao: %s (ne trebaš ništa raditi)", label, strings.Join(files, ", "))}
+}
+
+// runtimeHintRe: riječi koje znače da datoteku stvara program pri radu.
+var runtimeHintRe = regexp.MustCompile(`(?i)automatsk|stvara se|stvorit će se|stvori se|kreira se|kreirat će|generira se|nastaje|pri (prvom )?pokretanju|u radnom direktoriju|auto-?created|automatically|at runtime|on (first )?(run|start)|will be created|is created|gets created|generated`)
+
+// runtimeDataExts: podatkovne datoteke koje program obično stvara sam.
+var runtimeDataExts = map[string]bool{".db": true, ".sqlite": true, ".sqlite3": true, ".log": true, ".pid": true, ".lock": true}
+
+// createdAtRuntime: je li nepostojeća datoteka iz dokumentacije nešto što
+// program stvara sam (npr. "tasks.json stvara se automatski"). Gleda redak u
+// kojem se putanja spominje i redak iza njega.
+func createdAtRuntime(md, tok string) bool {
+	if runtimeDataExts[strings.ToLower(filepath.Ext(tok))] {
+		return true
+	}
+	lines := strings.Split(md, "\n")
+	for i, line := range lines {
+		if !strings.Contains(line, tok) {
+			continue
+		}
+		ctx := line
+		if i+1 < len(lines) {
+			ctx += " " + lines[i+1]
+		}
+		if runtimeHintRe.MatchString(ctx) {
+			return true
+		}
+	}
+	return false
 }
