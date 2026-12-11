@@ -289,3 +289,56 @@ func TestFinishWarningText(t *testing.T) {
 		t.Fatalf("krivo upozorenje: %s", w)
 	}
 }
+
+func TestAutoGofmt(t *testing.T) {
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{
+		"go.mod":  "module x\n",
+		"main.go": "package main\nfunc main()  {\n}", // loš razmak + bez zadnjeg newlinea
+	})
+	r := autoGofmtStep(dir, "")
+	if !r.Passed || !strings.Contains(r.Output, "sam formatirao: main.go") {
+		t.Fatalf("očekivao automatsko formatiranje: %s", r.Output)
+	}
+	if r := autoGofmtStep(dir, ""); r.Output != "--- gofmt (OK) ---" {
+		t.Fatalf("nakon formatiranja mora biti čisto: %s", r.Output)
+	}
+}
+
+func TestDocPathsRuntimeFile(t *testing.T) {
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{
+		"go.mod":  "module x\n",
+		"main.go": "package main\nfunc main(){}\n",
+		"README.md": "Server sluša na 8080. JSON datoteka `tasks.json` stvara se automatski u radnom direktoriju.\n" +
+			"- `main.go` - glavna logika\n- `app.db` - baza\n",
+	})
+	r := checkDocPathsStep(dir, []string{dir})
+	if !r.Passed || !strings.Contains(r.Output, "UPOZORENJE") || !strings.Contains(r.Output, "tasks.json") {
+		t.Fatalf("tasks.json koji program stvara sam smije biti samo upozorenje:\n%s", r.Output)
+	}
+	writeFiles(t, dir, map[string]string{"USAGE.md": "Uredi `settings.json` prije pokretanja.\n"})
+	if r := checkDocPathsStep(dir, []string{dir}); r.Passed {
+		t.Fatalf("settings.json koji korisnik treba imati mora pasti:\n%s", r.Output)
+	}
+}
+
+func TestSmokeServerUsesPortZero(t *testing.T) {
+	if testing.Short() {
+		t.Skip("gradi i pokreće program")
+	}
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{
+		"go.mod": "module example.com/srv\n\ngo 1.21\n",
+		"main.go": `package main
+
+import ("fmt"; "os")
+
+func main() { fmt.Println("PORT=" + os.Getenv("PORT") + " ADDR=" + os.Getenv("ADDR")) }
+`,
+	})
+	r := runSmokeStep(dir, "", ".")
+	if !r.Passed || !strings.Contains(r.Output, "PORT=0 ADDR=127.0.0.1:0") {
+		t.Fatalf("program mora dobiti PORT=0: %s", r.Output)
+	}
+}
