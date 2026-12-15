@@ -167,7 +167,7 @@ func buildProjectOverview(projectDir string) string {
 
 	var b strings.Builder
 	b.WriteString(overviewMarker + "\n")
-	b.WriteString("Ovo je STVARNO stanje diska sada (izračunato prije ovog koraka). Ne pozivaj list_files ni read_file samo da saznaš što već postoji - gledaj ovdje. Ne definiraj ponovno tip koji je već naveden.\n")
+	b.WriteString("Ovo je STVARNO stanje diska sada (izračunato prije ovog koraka). Putanje su relativne na project/ i točno ovako ih upisuješ u alate. Ne pozivaj list_files ni read_file samo da saznaš što već postoji - gledaj ovdje. Ne definiraj ponovno tip koji je već naveden.\n")
 	if currentPlan != "" {
 		b.WriteString("\nPLAN (tvoj, iz save_plan):\n" + currentPlan + "\n")
 	}
