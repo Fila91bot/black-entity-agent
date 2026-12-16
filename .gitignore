@@ -17,4 +17,19 @@ node_modules/
 .next/
 out/
 # radni direktorij agenta
-server/workspace/
+/server/workspace/*
+!/server/workspace/.skills/
+
+# Server runtime data
+/server/.env*
+/server/agent-orchestrator
+/server/dashboard/dashboard
+/server/agent.log
+/server/workspace/project/
+/server/*-backup-*/
+/server/*.bak
+/server/*.backup*
+
+# Local build metadata
+*.tsbuildinfo
+next-env.d.ts

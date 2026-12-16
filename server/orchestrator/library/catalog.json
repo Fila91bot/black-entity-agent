@@ -1,0 +1,15 @@
+[
+  "go/cmd/aicoder/b8be1f8b6ad1023f/main.go",
+  "go/internal/agent/c0c5ac79813802e1/agent.go",
+  "go/internal/cli/3b77a4f3524a8608/cli.go",
+  "go/internal/config/38e6508e184955d9/config.go",
+  "go/internal/diffutil/9c1437660fbf98f1/diffutil.go",
+  "go/internal/llm/01d3edfe0fba703a/types.go",
+  "go/internal/llm/650707293052e3eb/mock.go",
+  "go/internal/llm/c10e485d293c7bd0/client.go",
+  "go/internal/project/abc3fb6174ee3752/project.go",
+  "go/internal/security/3c807ad4ee44e566/scan.go",
+  "go/internal/security/46ddc2d5f41e60c1/types.go",
+  "go/internal/security/8a703b140f71df97/rules.go",
+  "go/internal/stack/55ba8d5e46e62011/stack.go"
+]

@@ -22,7 +22,7 @@ interface GeneratedAgent {
   samplePrompts: string[];
   fullCode: string;
   fileCount?: number;
-  source?: 'server' | 'sync';
+  source?: 'server' | 'sync' | 'direct';
   verificationPassed?: boolean;
   verificationFailed?: boolean;
   log?: string;
@@ -483,7 +483,7 @@ export default function Home() {
                     <div className="flex items-center gap-2">
                       <h2>{generatedAgent.agentName}</h2>
                       <span className="gw-pill-tag">
-                        {generatedAgent.verificationFailed ? 'agent · provjera NIJE prošla' : 'agent · gotovo'}
+                        {generatedAgent.source === 'direct' ? 'direct · neprovjereno' : generatedAgent.verificationFailed ? 'agent · provjera NIJE prošla' : 'agent · gotovo'}
                       </span>
                     </div>
                     <p style={{ fontSize: 12.5, color: 'var(--ember-bright)', margin: '4px 0 0', fontWeight: 500 }}>{generatedAgent.role}</p>
@@ -500,12 +500,12 @@ export default function Home() {
                   </div>
                 )}
 
-                <div>
+                {generatedAgent.source !== 'direct' && <div>
                   <div className="gw-eyebrow">{generatedAgent.source === 'server' ? 'README.md' : 'System prompt & pravila rada'}</div>
                   <pre className="gw-code-body" style={{ background: 'var(--surface)', border: '1px solid var(--line)', borderRadius: 10, whiteSpace: 'pre-wrap' }}>
                     {generatedAgent.systemPrompt}
                   </pre>
-                </div>
+                </div>}
 
                 {generatedAgent.tools && generatedAgent.tools.length > 0 && (
                   <div>
@@ -530,7 +530,7 @@ export default function Home() {
                       <span className="fname">
                         {generatedAgent.source === 'server'
                           ? `izvorni kod${generatedAgent.fileCount ? ` (${generatedAgent.fileCount} datoteka)` : ''}`
-                          : 'agent.ts'}
+                          : generatedAgent.source === 'direct' ? 'Odgovor modela' : 'agent.ts'}
                       </span>
                       <button type="button" className={`gw-copy-btn ${copiedCode ? 'copied' : ''}`} onClick={() => copyToClipboard(generatedAgent.fullCode)}>
                         <svg viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2" /><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1" /></svg>

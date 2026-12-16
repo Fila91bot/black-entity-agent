@@ -1,6 +1,6 @@
-import { generateObject } from 'ai';
+import { generateObject, generateText } from 'ai';
 import { z } from 'zod';
-import { isServerModel } from '@/lib/model-registry';
+import { isServerModel, isDirectStudioModel } from '@/lib/model-registry';
 import { openaiClient, openrouterClient } from '@/lib/ai-clients';
 
 // Server orchestrator zadaci znaju trajati i preko sat vremena (puna agentska
@@ -132,6 +132,28 @@ export async function POST(req: Request) {
           headers: { 'Content-Type': 'application/json' },
         });
       }
+    }
+
+    if (isDirectStudioModel(studioModel)) {
+      const result = await generateText({
+        model: openrouterClient.chat(studioModel),
+        prompt,
+        maxRetries: 0,
+        abortSignal: req.signal,
+      });
+      return Response.json({
+        mode: 'sync',
+        agent: {
+          agentName: studioModel,
+          role: 'Direct OpenRouter',
+          tagline: 'Bez servera, skillova i provjere koda',
+          systemPrompt: '',
+          tools: [],
+          samplePrompts: [],
+          fullCode: result.text,
+          source: 'direct',
+        },
+      });
     }
 
     const serverContext = await fetchServerContext();

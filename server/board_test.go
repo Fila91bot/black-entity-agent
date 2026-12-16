@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -30,7 +31,10 @@ func withTempWorkspace(t *testing.T) {
 func TestRunBoardToolCreateListAndUpdate(t *testing.T) {
 	withTempWorkspace(t)
 
-	created := runTool("create_task", `{"id":"task-1","role":"coder","goal":"Implementirati validaciju","scope":["src/"],"acceptance":["testovi prolaze"]}`)
+	if err := os.MkdirAll(filepath.Join(workspaceDir, "src"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	created := runTool("create_task", `{"id":"task-1","role":"coder","goal":"Implementirati validaciju","scope":["src/"],"allowed_commands":["go test ./..."],"working_dir":".","acceptance":["testovi prolaze"]}`)
 	if !strings.Contains(created, "dodan") {
 		t.Fatalf("create_task = %q", created)
 	}
@@ -105,6 +109,28 @@ func TestPathInTaskScope(t *testing.T) {
 	}
 }
 
+func TestListAndReadSkills(t *testing.T) {
+	withTempWorkspace(t)
+	skillPath := filepath.Join(workspaceDir, ".skills", "go-tests", "SKILL.md")
+	if err := os.MkdirAll(filepath.Dir(skillPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(skillPath, []byte("# Go tests\nRun focused tests first.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	listed, err := listSkills()
+	if err != nil || listed != "go-tests" {
+		t.Fatalf("listSkills() = %q, %v", listed, err)
+	}
+	content, err := readSkill("go-tests")
+	if err != nil || !strings.Contains(content, "Run focused tests first.") {
+		t.Fatalf("readSkill() = %q, %v", content, err)
+	}
+	if _, err := readSkill("../outside"); err == nil {
+		t.Fatal("readSkill accepted a path traversal")
+	}
+}
+
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -113,7 +139,10 @@ func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
 
 func TestDelegateTaskRunsAndCompletes(t *testing.T) {
 	withTempWorkspace(t)
-	created := runTool("create_task", `{"id":"task-1","role":"tester","goal":"Run tests","scope":["."],"acceptance":["Report test result"]}`)
+	if err := os.MkdirAll(filepath.Join(workspaceDir, "project"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	created := runTool("create_task", `{"id":"task-1","role":"tester","goal":"Run tests","scope":["project"],"allowed_commands":["go test ./..."],"working_dir":".","acceptance":["Report test result"]}`)
 	if !strings.Contains(created, "dodan") {
 		t.Fatalf("create_task = %q", created)
 	}
@@ -141,8 +170,8 @@ func TestDelegateTaskRunsAndCompletes(t *testing.T) {
 
 func TestDelegateTaskRequiresCompletedDependencies(t *testing.T) {
 	withTempWorkspace(t)
-	runTool("create_task", `{"id":"dep","role":"coder","goal":"Implement code","scope":["src"],"acceptance":["Code exists"]}`)
-	runTool("create_task", `{"id":"task","role":"tester","goal":"Test code","scope":["test"],"dependencies":["dep"],"acceptance":["Tests pass"]}`)
+	runTool("create_task", `{"id":"dep","role":"coder","goal":"Implement code","scope":["src"],"allowed_commands":["go test ./..."],"working_dir":".","acceptance":["Code exists"]}`)
+	runTool("create_task", `{"id":"task","role":"tester","goal":"Test code","scope":["test"],"dependencies":["dep"],"allowed_commands":["go test ./..."],"working_dir":".","acceptance":["Tests pass"]}`)
 	client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
 		t.Fatal("model call should not occur before dependency completion")
 		return nil, fmt.Errorf("unexpected model call")

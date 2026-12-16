@@ -231,8 +231,9 @@ func TestRunVerificationCatchesDeadCode(t *testing.T) {
 	}
 	dir := t.TempDir()
 	writeFiles(t, dir, map[string]string{
-		"go.mod":    "module example.com/adv\n\ngo 1.21\n",
-		"README.md": "Pokreni `go run ./cmd/adv`.\n",
+		"go.mod":               "module example.com/adv\n\ngo 1.21\n",
+		"README.md":            "Pokreni `go run ./cmd/adv`.\n",
+		"cmd/adv/main_test.go": "package main\nimport \"testing\"\nfunc TestFlow(t *testing.T){main()}\nfunc TestFunctions(t *testing.T){if DefaultConfigPath()!=\"config.yaml\"{t.Fatal(\"wrong config\")}}\n",
 		"cmd/adv/main.go": `package main
 
 import "fmt"
@@ -261,7 +262,7 @@ func DefaultConfigPath() string { return "config.yaml" }
 	if passed, report := runVerification(dir); !passed {
 		t.Fatalf("nakon popravka treba proći:\n%s", report)
 	}
-	if entries, _ := os.ReadDir(filepath.Join(dir, "cmd", "adv")); len(entries) != 1 {
+	if entries, _ := os.ReadDir(filepath.Join(dir, "cmd", "adv")); len(entries) != 2 {
 		t.Errorf("u project/ ne smije ostati binarka: %v", entries)
 	}
 }

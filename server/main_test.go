@@ -180,8 +180,8 @@ func TestModelForRole_KnownRoles(t *testing.T) {
 }
 
 func TestModelForRole_UnknownFallback(t *testing.T) {
-	if modelForRole("unknown") != modelName {
-		t.Error("nepoznata uloga treba vratiti defaultni modelName")
+	if modelForRole("unknown") != "deepseek/deepseek-v4.1-flash-1017" {
+		t.Error("nepoznata uloga treba vratiti worker model")
 	}
 }
 
@@ -244,5 +244,20 @@ func TestTruncateCommandOutput(t *testing.T) {
 	}
 	if !strings.Contains(out, "preskočeno 100") {
 		t.Errorf("neočekivan izlaz: %s", out)
+	}
+}
+
+func TestHybridWorkerRouting(t *testing.T) {
+	old := modelName
+	defer func() { modelName = old }()
+	for _, agent := range []string{defaultModel, "anthropic/claude-sonnet-5.5", "anthropic/claude-opus-5.5", "nvidia/nemotron-3.5-lightning:free", "deepseek/deepseek-v4.1-flash-1017"} {
+		modelName = agent
+		want := "deepseek/deepseek-v4.1-flash-1017"
+		if agent == want {
+			want = "openai/gpt-oss-120b"
+		}
+		if got := modelForRole("coder"); got != want {
+			t.Fatalf("%s: got %s want %s", agent, got, want)
+		}
 	}
 }

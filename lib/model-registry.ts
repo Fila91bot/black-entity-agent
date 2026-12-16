@@ -87,6 +87,80 @@ export const STATIC_MODEL_REGISTRY: ModelDefinition[] = [
     enabled: true,
   },
 
+  {
+    id: 'server:deepseek/deepseek-v4.1-flash-1017',
+    name: 'DeepSeek V4.1 Flash (Server)',
+    provider: 'server', tier: 'paid', contextK: 1000,
+    capabilities: ['code', 'tools', 'fast'], badge: 'Hybrid',
+    usedIn: ['studio'], enabled: true,
+  },
+  {
+    id: 'server:deepseek/deepseek-v4.1-flash-1214',
+    name: 'DeepSeek V4.1 Flash 1214 (Server)',
+    provider: 'server', tier: 'paid', contextK: 1000,
+    capabilities: ['code', 'tools', 'fast'], badge: 'Hybrid',
+    usedIn: ['studio'], enabled: true,
+  },
+  // Direct Studio comparison — no server orchestration.
+  {
+    id: 'recursive/flint-v1.1:free',
+    name: 'Recursive Flint v1.1',
+    provider: 'openrouter',
+    tier: 'free',
+    contextK: 262,
+    capabilities: ['chat', 'code'],
+    badge: 'Free',
+    usedIn: ['chat'],
+    enabled: true,
+  },
+  {
+    id: 'nvidia/nemotron-3.5-lightning:free',
+    name: 'NVIDIA Nemotron 3.5 Lightning',
+    provider: 'openrouter',
+    tier: 'free',
+    contextK: 1000,
+    capabilities: ['chat', 'code'],
+    badge: 'Free',
+    usedIn: ['chat'],
+    enabled: true,
+  },
+
+  {
+    id: 'google/gemma-4-26b-a4b-it:free',
+    name: 'Gemma 4 26B A4B',
+    provider: 'openrouter',
+    tier: 'free',
+    contextK: 262,
+    capabilities: ['chat', 'code', 'tools'],
+    badge: 'Free',
+    description: 'Google Gemma 4 26B A4B — otvoreni model, besplatna varijanta na OpenRouteru',
+    usedIn: ['chat'],
+    enabled: true,
+  },
+
+  {
+    id: 'deepseek/deepseek-v4.1-flash-1017',
+    name: 'DeepSeek V4.1 Flash',
+    provider: 'openrouter',
+    tier: 'paid',
+    contextK: 1000,
+    capabilities: ['chat', 'code', 'fast', 'long-context'],
+    badge: 'Paid',
+    usedIn: ['chat'],
+    enabled: true,
+  },
+  {
+    id: 'deepseek/deepseek-v4.1-flash-1214',
+    name: 'DeepSeek V4.1 Flash 1214',
+    provider: 'openrouter',
+    tier: 'paid',
+    contextK: 1000,
+    capabilities: ['chat', 'code', 'fast', 'long-context'],
+    badge: 'Paid',
+    usedIn: ['chat'],
+    enabled: true,
+  },
+
   // ── OPENROUTER FREE ─────────────────────────────────────────────────────────
   {
     id: 'nvidia/nemotron-3-ultra-550b-a55b:free',
@@ -199,7 +273,7 @@ export const STATIC_MODEL_REGISTRY: ModelDefinition[] = [
     capabilities: ['chat', 'code', 'reasoning', 'vision', 'tools', 'long-context'],
     badge: 'Premium',
     description: 'Anthropic Claude 3.5 — vrh za analize i pisanje',
-    usedIn: ['chat', 'studio'],
+    usedIn: ['chat'],
     enabled: true,
   },
   {
@@ -223,7 +297,7 @@ export const STATIC_MODEL_REGISTRY: ModelDefinition[] = [
     name: 'Gemma 4 31B',
     provider: 'openrouter',
     tier: 'free',
-    contextK: 128,
+    contextK: 262,
     capabilities: ['chat', 'code', 'tools'],
     badge: '100% Besplatno',
     description: 'Google Gemma 4 31B — otvoreni model, besplatna varijanta na OpenRouteru',
@@ -278,7 +352,7 @@ export function getChatModels(registry: ModelDefinition[] = STATIC_MODEL_REGISTR
 }
 
 export function getStudioModels(registry: ModelDefinition[] = STATIC_MODEL_REGISTRY): ModelDefinition[] {
-  return registry.filter((m) => m.enabled && m.usedIn.includes('studio'));
+  return registry.filter((m) => m.enabled && m.usedIn.includes('studio') && isServerModel(m.id));
 }
 
 export function isServerModel(id: string): boolean {
@@ -288,4 +362,8 @@ export function isServerModel(id: string): boolean {
 export function formatContextSize(contextK: number): string {
   if (contextK >= 1000) return `${contextK / 1000}M`;
   return `${contextK}K`;
+}
+
+export function isDirectStudioModel(id: string): boolean {
+  return false;
 }
