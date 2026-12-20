@@ -296,12 +296,12 @@ Ove upute pretpostavljaju već konfiguriran serverski backend. Izvorni kod serve
 
 ### Provjera serverskog koda
 
-Iz korijena repozitorija pokreni sljedeće naredbe. Izričit popis paketa izostavlja arhivirane komponente biblioteke koje ovise o izvornim projektima.
+Iz korijena repozitorija pokreni sljedeće naredbe. Zasebni modul `server/orchestrator/library/go.mod` izuzima arhivirane komponente iz provjera `./...` jer ovise o izvornim projektima.
 
 ```bash
 cd server
-go test . ./dashboard ./internal/...
-go vet . ./dashboard ./internal/...
+go test ./...
+go vet ./...
 go build -o /dev/null .
 ```
 

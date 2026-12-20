@@ -25,6 +25,9 @@ func libraryTool(name, raw string, worker bool) string {
 	}
 	defer root.Close()
 	p := a["path"]
+	if p == "go.mod" {
+		return "Greška: go.mod biblioteke nije komponenta"
+	}
 	if !fs.ValidPath(p) || p == "." {
 		return "Greška: navedi relativnu datoteku biblioteke"
 	}
@@ -126,7 +129,7 @@ func libraryCatalog() error {
 			return nil
 		}
 		r, _ := filepath.Rel(libraryDir, p)
-		if r != "catalog.json" {
+		if r != "catalog.json" && r != "go.mod" {
 			entries = append(entries, filepath.ToSlash(r))
 		}
 		return nil

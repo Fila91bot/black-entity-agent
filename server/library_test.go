@@ -90,3 +90,23 @@ func TestLibraryCapacity(t *testing.T) {
 		t.Fatal("wrong default")
 	}
 }
+
+func TestLibraryModuleMarker(t *testing.T) {
+	old := libraryDir
+	libraryDir = t.TempDir()
+	defer func() { libraryDir = old }()
+	if err := os.WriteFile(filepath.Join(libraryDir, "go.mod"), []byte("module archive\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := libraryInit(); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(libraryDir, "catalog.json"))
+	if err != nil || strings.Contains(string(data), "go.mod") {
+		t.Fatalf("catalog: %s, error: %v", data, err)
+	}
+	got := libraryTool("library_import", `{"path":"go.mod","destination":"project/go.mod"}`, false)
+	if !strings.Contains(got, "nije komponenta") {
+		t.Fatal(got)
+	}
+}
