@@ -1,5 +1,7 @@
 # AI Gateway & Studio
 
+[Brzo pokretanje i rješavanje problema](QUICKRUN.md)
+
 > Platforma za izradu specijaliziranih AI agenata, razvojnih alata i programa s integriranim AI asistentima, namijenjenih jasno definiranim zadacima.
 
 **Studio nije generator univerzalnog agenta koji radi sve.** Njegova je svrha izgraditi konkretan, funkcionalan softverski proizvod: agenta za određenu domenu, CLI alat, API servis, sigurnosni analizator ili aplikaciju s AI mogućnostima.
@@ -96,7 +98,7 @@ Chat nije isti izvršni sustav kao Studio i ne pokreće njegov razvojni workflow
 
 ## 4. Studio: modeli
 
-Studio sadrži pet serverskih opcija i direktni Nemotron kad je dostupan u katalogu OpenRoutera.
+Studio sadrži sedam serverskih opcija i direktni Nemotron kad je dostupan u katalogu OpenRoutera.
 
 | Model | Namjena |
 | --- | --- |
@@ -121,12 +123,12 @@ Cijene, dostupnost, limiti i stvarni kontekst ovise o pružatelju i mogu se prom
 
 1. Korisnik opisuje proizvod, odabire specijalizaciju i model.
 2. Next.js šalje cilj dashboardu. Dashboard pokreće orchestrator i odmah vraća odgovor.
-3. Orchestrator čisti prethodni radni prostor, učitava pravila i izrađuje plan, README, arhitekturu i osnovne ugovore projekta.
+3. Orkestrator priprema radni prostor. Auditor iz cilja izdvaja minimalne uvjete prije nego što glavni agent napiše README, arhitekturu i plan.
 4. Nakon pripreme pregledava katalog trajne biblioteke i po potrebi uvozi relevantne komponente. Ako nema odgovarajućeg koda, nastavlja od nule.
 5. Glavni agent implementira sam ili delegira neovisne cjeline workerima. Plan i zadaci služe očuvanju konteksta tijekom rada.
 6. Agent koristi stvarne alate za zapisivanje, čitanje, pretraživanje i provjeru datoteka. Po potrebi provjerava dokumentaciju preko web pretrage.
 7. Implementacija se integrira i testira. Neuspjesi se analiziraju i popravljaju unutar raspoloživog budžeta koraka.
-8. Orchestrator pokreće završnu verifikaciju neovisno o tvrdnji modela da je završio. Nakon uspješnog završnog reviewa automatski izdvaja prihvatljive komponente u biblioteku.
+8. Orchestrator pokreće završnu verifikaciju neovisno o tvrdnji modela da je završio. Nakon prolaza tehničkih provjera slijedi audit. Tek uz odobrenje auditora i prolaz svih provjera, uključujući lint ako postoji, orkestrator može spremiti komponente u biblioteku.
 9. Frontend dohvaća rezultat i logove.
 
 Frontend provjerava status svake četiri sekunde. Dugotrajan posao nije vezan uz trajanje jednog HTTP zahtjeva. Dashboard odbija novi zahtjev ako je postojeći agent aktivan.
@@ -204,6 +206,22 @@ Ako nema prepoznatljivog Go ili Node modula, završna verifikacija ne prolazi. O
 
 **Prolaz builda i testova nije dokaz potpune sigurnosti ili ispunjenja svih poslovnih zahtjeva.** Prije produkcije potreban je ljudski pregled, dodatni acceptance testovi i sigurnosna provjera prema stvarnom okruženju.
 
+### Neovisna kontrola isporuke
+
+Auditor objavljuje od jednog do četiri numerirana uvjeta, svaki do 25 riječi. Smije tražiti samo izričite zahtjeve korisnika i ono što je nužno za siguran i ispravan rad. Orkestrator i workeri pri svakom pozivu dobivaju iste uvjete i popis dopuštenih naredbi. Uređivanje radnih zadataka ne mijenja te dvije sekcije ploče.
+
+Završni pregled obuhvaća izvorni cilj, kriterije, tekstualne izvore i izvještaj provjera. Auditor nema razvojne alate ni povijest razgovora. Orkestrator uspoređuje `run_id` i SHA-256 pregledanih izvora prije i nakon pregleda.
+
+| Odluka | Posljedica |
+| --- | --- |
+| `APPROVED` | Uz prazan popis nalaza i nepromijenjene izvore dopušta isporuku. |
+| `REJECTED` | Vraća konkretne nalaze na popravak u okviru postojećeg broja pokušaja. |
+| `INCONCLUSIVE` | Zaustavlja isporuku. Razlog potraži u zapisima `[AUDITOR]`. |
+
+Studio prikazuje uspjeh samo uz `VERIFIED` i `checks_passed=true`. Nepotpun ili nevaljan odgovor auditora blokira odobrenje. Ako početni kriteriji nisu dostupni, zadatak završava sa `STARTUP_ERROR`.
+
+Auditor radi u zasebnom procesu pod istim OS računom. Koristi serverski `OPENROUTER_API_KEY` i model iz `AUDITOR_MODEL` (zadano `z-ai/glm-5.3:free`). Pregledani kod šalje se modelu. Filtri tajni su heuristički. Pregled preskače direktorije iz `skipDirName`. Više od 400 000 bajtova pregledanih datoteka, binarni sadržaj, simboličke poveznice ili prepoznate tajne mogu blokirati audit.
+
 ## 7. Sigurnosni model i granice
 
 Orchestrator ograničava izravne naredbe modela pomoću allowliste. Dopuštene su određene Go, npm i npx naredbe, odabrane naredbe za pregled datoteka te ograničeni help/version pozivi vlastitih izvršnih datoteka.
@@ -274,9 +292,22 @@ Na serveru se status usluge može provjeriti naredbom:
 systemctl status agent-dashboard
 ```
 
-Ove upute pretpostavljaju već konfiguriran serverski backend. Sam frontend repozitorij nije dovoljan za instalaciju cijelog izvršnog sustava od nule.
+Ove upute pretpostavljaju već konfiguriran serverski backend. Izvorni kod servera je u `server/`. Pokretanje Next.js aplikacije ne instalira serverske servise.
+
+### Provjera serverskog koda
+
+Iz korijena repozitorija pokreni sljedeće naredbe. Izričit popis paketa izostavlja arhivirane komponente biblioteke koje ovise o izvornim projektima.
+
+```bash
+cd server
+go test . ./dashboard ./internal/...
+go vet . ./dashboard ./internal/...
+go build -o /dev/null .
+```
 
 ### Provjera frontenda
+
+Pokreni iz korijena repozitorija.
 
 ```bash
 npx tsc --noEmit
@@ -313,6 +344,8 @@ Frontend:
 
 Server (odvojeni deployment):
   main.go
+  auditor.go
+  command_board.go
   workflow.go
   library.go
   library_test.go
@@ -420,12 +453,3 @@ Trajanje i trošak ovise o složenosti zadatka, modelu, broju poziva, workerima,
 - Developer zadržava odgovornost za konačnu isporuku.
 
 AI Gateway & Studio služi ubrzanju razvoja specijaliziranih softverskih proizvoda. Vrijednost sustava mjeri se kvalitetom stvarnog rezultata i količinom rada koju developer više ne mora obaviti ručno.
-
-
-## Neovisna kontrola isporuke
-
-Prije implementacije auditor iz izvornog cilja daje 1–4 numerirana uvjeta do 25 riječi. Navodi samo izričite zahtjeve i ono što je nužno za siguran i ispravan rad. Svaki poziv glavnom modelu i workerima dobiva iste uvjete uz postojeće dopuštene naredbe. Radni zadaci ostaju odvojeni.
-
-Nakon tehničke provjere auditor dobiva cilj, kriterije, izvještaj i tekstualne izvore bez povijesti razgovora i razvojnih alata. REJECTED vraća konkretne nalaze unutar postojećeg budžeta popravaka. INCONCLUSIVE ili nedostupnost blokira isporuku. VERIFIED i arhiviranje zahtijevaju APPROVED za isti run_id i nepromijenjen SHA-256 pregledanih izvora. Za biblioteku i dalje vrijede stroži uvjeti za lint. Studio priznaje uspjeh samo za VERIFIED uz checks_passed=true.
-
-Auditor je zaseban proces pod istim OS računom. AUDITOR_MODEL određuje operater (zadano z-ai/glm-5.3:free). Pozivi idu preko OpenRoutera. Nema OS izolacije od pokrenutih testova. Izvori iznad 400000 bajtova, binarni sadržaj, poveznice i prepoznate tajne zaustavljaju audit. Generirani direktoriji iz skipDirName izostavljeni su iz pregleda. Za provjeru servera koristi go test . ./dashboard ./internal/... i go vet s istim paketima.
