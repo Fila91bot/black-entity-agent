@@ -96,21 +96,24 @@ Chat nije isti izvršni sustav kao Studio i ne pokreće njegov razvojni workflow
 
 ## 4. Studio: modeli
 
-Trenutni Studio izbornik sadrži pet serverskih modela.
+Studio sadrži pet serverskih opcija i direktni Nemotron kad je dostupan u katalogu OpenRoutera.
 
 | Model | Namjena |
 | --- | --- |
-| NVIDIA Nemotron 3 Ultra 550B | Zadani model; besplatna opcija prema registru |
+| NVIDIA Nemotron 3 Ultra 550B (Server) | Zadani model s orkestratorom |
+| Nemotron 3 Ultra 550B (Direktno) | Isti besplatni model preko OpenRoutera, samo korisnički prompt, bez alata i provjera |
 | DeepSeek V4.1 Flash 1017 | Ekonomičan, prethodno testiran model |
 | DeepSeek V4.1 Flash 1214 | Novija opcija za svakodnevne i kompleksnije zadatke |
+| GLM 5.3 Free | Besplatni glavni agent i workeri preko OpenRoutera (`z-ai/glm-5.3:free`), bez fallbacka |
+| Meta Muse Glimmer 1.5 30B | Plaćeni model za programiranje i pozive alata preko OpenRoutera (`meta/muse-glimmer-1.5`) |
 | Claude Sonnet 5.5 | Zahtjevniji razvojni zadaci |
 | Claude Opus 5.5 | Složeni zadaci kod kojih je prihvatljiv veći trošak |
 
-Svi navedeni modeli koriste serverski orchestrator. Lightning nije u Studio izborniku, ali ostaje u Chatu. Interna serverska lista dopuštenih modela može biti šira od UI kataloga.
+Direktna opcija vraća tekst modela s oznakom „neprovjereno”. Za nju se ne pokreće serverski zadatak i ne čisti se workspace. Lightning nije u Studio izborniku, ali ostaje u Chatu. Interna serverska lista dopuštenih modela može biti šira od UI kataloga.
 
-DeepSeek 1017 i 1214 koriste GPT-OSS-120B kao model workera; ostali koriste DeepSeek 1017. Delegiranje nije obavezno za svaki zadatak. Glavni agent odgovara za integraciju i isporuku.
+DeepSeek 1017 i 1214 koriste GPT-OSS-120B kao model workera; GLM 5.3 Free koristi isti besplatni model za workere, ostali koriste DeepSeek 1017. Delegiranje nije obavezno za svaki zadatak. Glavni agent odgovara za integraciju i isporuku.
 
-Nemotron Ultra ima dodatni profil prilagođen njegovu načinu rada. Osnovna pravila sigurnosti i završne verifikacije ostaju zajednička.
+Serverski Nemotron Ultra ima dodatni profil prilagođen njegovu načinu rada. Osnovna pravila sigurnosti i završne verifikacije ostaju zajednička.
 
 Cijene, dostupnost, limiti i stvarni kontekst ovise o pružatelju i mogu se promijeniti. Besplatni glavni model ne znači nužno besplatan cijeli zadatak jer workeri mogu koristiti plaćene modele.
 
@@ -171,6 +174,12 @@ Worker prijavljuje glavnom agentu potrebnu datoteku, funkciju i razlog. Uvoz ne 
 
 Biblioteka je izvan čišćenja i redovnog build/test pregleda aktivnog projekta. Ograničenja pristupa provode se kroz AI alate; nisu potpuna OS izolacija od izvršavanih build skripti i testova. Stvarni učinak ponovne uporabe na brzinu i kvalitetu treba potvrditi kroz buduće zadatke.
 
+### Identitet zadatka i ishod
+
+Dashboard pokreće jedan zadatak odjednom. Vraća run_id i sprema trenutno stanje u run.json izvan radne mape. Studio veže provjere statusa i rezultat uz taj ID. Ako je počeo drugi zadatak, zahtjev za stari rezultat dobiva HTTP 409. Nema arhive starih projekata.
+
+Ishod i provjera koda su zasebni. VERIFIED označava dovršen i provjeren projekt, VERIFICATION_FAILED neuspjeh provjere nakon popravaka, PROVIDER_ERROR nedostupnost modela, PARTIAL prekid odgovora, STEP_LIMIT potrošene korake i STARTUP_ERROR pogrešku pokretanja. RUNNING označava rad u tijeku. UNKNOWN znači da nema potvrđenog završetka. Studio prikazuje provjeru kao uspješnu, neuspješnu ili nepotvrđenu prema strukturiranom rezultatu, ne prema tekstu loga.
+
 ## 6. Završna verifikacija
 
 Orchestrator traži Go i Node.js module unutar stabla generiranog projekta, uključujući podmodule.
@@ -187,7 +196,9 @@ Orchestrator traži Go i Node.js module unutar stabla generiranog projekta, uklj
 
 Node ovisnosti instaliraju se prije provjere. Node lint je trenutačno soft provjera: neuspjeh se bilježi, ali sam po sebi ne blokira prolaz. Ostale obavezne neuspješne provjere blokiraju uspješnu završnu verifikaciju.
 
-Go TestFlow treba provjeriti glavni funkcionalni tok, a TestFunctions relevantne funkcije stvarnim tvrdnjama. Sam naziv testa ne dokazuje njegovu kvalitetu.
+Svaka Go izvršna datoteka mora na `--help` ispisati upute i završiti kodom 0 unutar tri sekunde iz prazne privremene mape. Za Go i Node agent dobiva uputu da testira tipičan primjer iz README-a kroz javni ulaz programa i provjeri rezultat koji korisnik dobiva.
+
+Go TestFlow treba provjeriti glavni funkcionalni tok, a TestFunctions relevantne funkcije stvarnim tvrdnjama. Orkestrator povezuje izvršene Go testove s izvornim kodom i AST provjerom traži poziv implementacije i provjeru rezultata, uključujući lokalne pomoćne funkcije. To je heuristika koja može zahtijevati prilagodbu nestandardnih testova.
 
 Ako nema prepoznatljivog Go ili Node modula, završna verifikacija ne prolazi. Ostali jezici mogu biti generirani, ali trenutačno nemaju jednaku ugrađenu završnu provjeru.
 
@@ -215,7 +226,7 @@ SSH tunel štiti transport i omogućuje pristup loopback dashboardu, ali nije za
 - Node.js kompatibilan s Next.js 16 (20.9 ili noviji), npm.
 - OpenRouter API ključ za odgovarajuće modele.
 - OpenAI ključ ako se koriste izravni OpenAI modeli.
-- Za Studio: pristup konfiguriranom Linux serveru s Go i Node/npm alatima, orchestratorom i dashboardom.
+- Za serverske opcije Studija potreban je pristup konfiguriranom Linux serveru s Go i Node/npm alatima, orchestratorom i dashboardom.
 - SSH klijent i odobren pristup serveru.
 
 ### Lokalna aplikacija
@@ -281,8 +292,10 @@ npm run start
 | /api/chat | Streaming razgovora i alati |
 | /api/models | Katalog modela |
 | POST /api/studio | Pokretanje zadatka |
-| GET /api/studio/status | Status i live log |
-| GET /api/studio/result | Generirane datoteke i završni log |
+| GET /api/studio/status?run_id=ID | Status i live log |
+| GET /api/studio/result?run_id=ID | Generirane datoteke i završni log |
+
+Zadatak se pokreće u Studiju. Stranica dashboarda služi samo za nadzor servera, agenta i zadnjih 40 redaka loga. Next.js na serveru šalje POST /api/run. Dashboard odbija izravne zahtjeve preglednika s oznakom Origin ili Sec-Fetch-Site, uključujući stare kartice. To nije provjera identiteta drugih API klijenata.
 
 Dashboard izlaže /api/run, /api/status, /api/studio-context, /api/studio/files i /api/studio/log.
 
@@ -318,7 +331,7 @@ Server (odvojeni deployment):
     project/
 ```
 
-Odabir serverskog modela prenosi se oznakom ORCH_MODEL u zahtjevu. Orchestrator provjerava model prema vlastitoj listi. Zadani Studio model je server:nemotron. Interni kod sadrži i starije sinkrone generacijske grane, ali trenutačni Studio izbornik nudi samo serverske modele.
+Odabir serverskog modela prenosi se oznakom ORCH_MODEL u zahtjevu. Orchestrator provjerava model prema vlastitoj listi. Zadani Studio model je server:nemotron. Direktni Nemotron koristi nvidia/nemotron-3-ultra-550b-a55b:free i lokalni OPENROUTER_API_KEY.
 
 ## 10. Rezultati i radni prostor
 
@@ -407,3 +420,12 @@ Trajanje i trošak ovise o složenosti zadatka, modelu, broju poziva, workerima,
 - Developer zadržava odgovornost za konačnu isporuku.
 
 AI Gateway & Studio služi ubrzanju razvoja specijaliziranih softverskih proizvoda. Vrijednost sustava mjeri se kvalitetom stvarnog rezultata i količinom rada koju developer više ne mora obaviti ručno.
+
+
+## Neovisna kontrola isporuke
+
+Prije implementacije auditor iz izvornog cilja daje 1–4 numerirana uvjeta do 25 riječi. Navodi samo izričite zahtjeve i ono što je nužno za siguran i ispravan rad. Svaki poziv glavnom modelu i workerima dobiva iste uvjete uz postojeće dopuštene naredbe. Radni zadaci ostaju odvojeni.
+
+Nakon tehničke provjere auditor dobiva cilj, kriterije, izvještaj i tekstualne izvore bez povijesti razgovora i razvojnih alata. REJECTED vraća konkretne nalaze unutar postojećeg budžeta popravaka. INCONCLUSIVE ili nedostupnost blokira isporuku. VERIFIED i arhiviranje zahtijevaju APPROVED za isti run_id i nepromijenjen SHA-256 pregledanih izvora. Za biblioteku i dalje vrijede stroži uvjeti za lint. Studio priznaje uspjeh samo za VERIFIED uz checks_passed=true.
+
+Auditor je zaseban proces pod istim OS računom. AUDITOR_MODEL određuje operater (zadano z-ai/glm-5.3:free). Pozivi idu preko OpenRoutera. Nema OS izolacije od pokrenutih testova. Izvori iznad 400000 bajtova, binarni sadržaj, poveznice i prepoznate tajne zaustavljaju audit. Generirani direktoriji iz skipDirName izostavljeni su iz pregleda. Za provjeru servera koristi go test . ./dashboard ./internal/... i go vet s istim paketima.

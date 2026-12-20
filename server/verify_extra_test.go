@@ -196,6 +196,7 @@ func main() { flag.Parse(); fmt.Println("radi") }
 
 func main() { var m map[string]int; m["x"] = 1 }
 `,
+		"empty/main.go": "package main\nfunc main(){}\n",
 		"exit3/main.go": `package main
 
 import "os"
@@ -212,14 +213,17 @@ func main() { time.Sleep(time.Minute) }
 	if r := runSmokeStep(dir, "", "ok"); !r.Passed {
 		t.Errorf("ok program: %s", r.Output)
 	}
-	if r := runSmokeStep(dir, "", "exit3"); !r.Passed || !strings.Contains(r.Output, "izlazni kod 3") {
-		t.Errorf("izlazni kod != 0 bez pada treba proći: %s", r.Output)
+	if r := runSmokeStep(dir, "", "empty"); r.Passed {
+		t.Error("prazna pomoć prošla")
+	}
+	if r := runSmokeStep(dir, "", "exit3"); r.Passed || !strings.Contains(r.Output, "exit status 3") {
+		t.Errorf("izlazni kod 3 mora pasti: %s", r.Output)
 	}
 	if r := runSmokeStep(dir, "", "pada"); r.Passed {
 		t.Errorf("panic mora pasti: %s", r.Output)
 	}
-	if r := runSmokeStep(dir, "", "server"); !r.Passed {
-		t.Errorf("program koji radi dulje (server) treba proći: %s", r.Output)
+	if r := runSmokeStep(dir, "", "server"); r.Passed {
+		t.Errorf("server koji ignorira --help mora pasti: %s", r.Output)
 	}
 }
 
@@ -233,7 +237,7 @@ func TestRunVerificationCatchesDeadCode(t *testing.T) {
 	writeFiles(t, dir, map[string]string{
 		"go.mod":               "module example.com/adv\n\ngo 1.21\n",
 		"README.md":            "Pokreni `go run ./cmd/adv`.\n",
-		"cmd/adv/main_test.go": "package main\nimport \"testing\"\nfunc TestFlow(t *testing.T){main()}\nfunc TestFunctions(t *testing.T){if DefaultConfigPath()!=\"config.yaml\"{t.Fatal(\"wrong config\")}}\n",
+		"cmd/adv/main_test.go": "package main\nimport \"testing\"\nfunc TestFlow(t *testing.T){main();if DefaultConfigPath()==\"\"{t.Fatal(\"empty path\")}}\nfunc TestFunctions(t *testing.T){if DefaultConfigPath()!=\"config.yaml\"{t.Fatal(\"wrong config\")}}\n",
 		"cmd/adv/main.go": `package main
 
 import "fmt"
@@ -341,5 +345,15 @@ func main() { fmt.Println("PORT=" + os.Getenv("PORT") + " ADDR=" + os.Getenv("AD
 	r := runSmokeStep(dir, "", ".")
 	if !r.Passed || !strings.Contains(r.Output, "PORT=0 ADDR=127.0.0.1:0") {
 		t.Fatalf("program mora dobiti PORT=0: %s", r.Output)
+	}
+}
+
+func TestLateFailureReported(t *testing.T) {
+	out := strings.Repeat(`{"Action":"output","Package":"example","Test":"TestOK","Output":"good\n"}`+"\n", 300) +
+		`{"Action":"output","Package":"example","Test":"TestFlow","Output":"api_test.go:81: expected 200 got 404\n"}
+{"Action":"fail","Package":"example","Test":"TestFlow"}`
+	got := goTestSummary([]byte(out), nil, false)
+	if !strings.Contains(got, "expected 200 got 404") || strings.Contains(got, "good") {
+		t.Fatal(got)
 	}
 }

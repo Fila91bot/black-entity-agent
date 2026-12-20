@@ -1,4 +1,4 @@
-import { generateObject, generateText } from 'ai';
+import { APICallError, generateObject, generateText } from 'ai';
 import { z } from 'zod';
 import { isServerModel, isDirectStudioModel } from '@/lib/model-registry';
 import { openaiClient, openrouterClient } from '@/lib/ai-clients';
@@ -69,19 +69,27 @@ function orchestratorModelFor(studioModel?: string): string | undefined {
   return studioModel.slice('server:'.length);
 }
 
-async function startOrchestratorTask(goal: string, model?: string): Promise<void> {
+async function startOrchestratorTask(goal: string, model?: string): Promise<string> {
   // Model ide na server kao oznaka u prvom retku cilja — orchestrator je
   // pročita i makne. Tako radi bez ikakve izmjene agent-dashboarda. Šaljemo ga
   // i kao zasebno polje "model", za slučaj da ga dashboard kasnije prosljeđuje.
   const fullGoal = model ? `[ORCH_MODEL: ${model}]\n${goal}` : goal;
   let res: Response;
   try {
+    // A legacy dashboard could launch a job before reporting that it lacks run IDs.
+    const check = await dashboardFetch('/api/status', { cache: 'no-store' });
+    if (!check.ok || !Object.hasOwn(await check.json(), 'run_id')) {
+      throw new Error('DASHBOARD_VERSION');
+    }
     res = await dashboardFetch('/api/run', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(model ? { goal: fullGoal, model } : { goal: fullGoal }),
     });
-  } catch {
+  } catch (error) {
+    if (error instanceof Error && error.message === 'DASHBOARD_VERSION') {
+      throw new Error('Dashboard nije potvrdio podršku za run_id. Provjeri je li servis ažuriran. Zadatak nije pokrenut.');
+    }
     throw new Error(
       'Ne mogu se spojiti na server. Provjeri je li SSH tunel otvoren (ssh -L 8091:localhost:8091 -N -f agent@2.29.208.74) i radi li agent-dashboard na serveru.'
     );
@@ -94,6 +102,11 @@ async function startOrchestratorTask(goal: string, model?: string): Promise<void
     const text = await res.text().catch(() => '');
     throw new Error(`Server je odbio zadatak (HTTP ${res.status}): ${text}`);
   }
+  const { run_id } = await res.json();
+  if (typeof run_id !== 'string' || !/^[0-9a-f]{32}$/.test(run_id)) {
+    throw new Error('Dashboard nije potvrdio ID zadatka. Provjeri status prije novog pokušaja.');
+  }
+  return run_id;
 }
 
 function buildGoal(prompt: string, specialization?: string): string {
@@ -119,8 +132,8 @@ export async function POST(req: Request) {
 
     if (!studioModel || isServerModel(studioModel)) {
       try {
-        await startOrchestratorTask(buildGoal(prompt, specialization), orchestratorModelFor(studioModel));
-        return new Response(JSON.stringify({ mode: 'async', started: true }), {
+        const run_id = await startOrchestratorTask(buildGoal(prompt, specialization), orchestratorModelFor(studioModel));
+        return new Response(JSON.stringify({ mode: 'async', started: true, run_id }), {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
         });
@@ -135,12 +148,26 @@ export async function POST(req: Request) {
     }
 
     if (isDirectStudioModel(studioModel)) {
-      const result = await generateText({
-        model: openrouterClient.chat(studioModel),
-        prompt,
-        maxRetries: 0,
-        abortSignal: req.signal,
-      });
+      let result;
+      try {
+        result = await generateText({
+          model: openrouterClient.chat(studioModel),
+          prompt,
+          maxRetries: 0,
+          abortSignal: req.signal,
+        });
+      } catch (error) {
+        if (!APICallError.isInstance(error)) throw error;
+        const degraded = /DEGRADED function cannot be invoked/i.test(error.responseBody ?? '');
+        const reason = degraded ? 'NVIDIA je označila uslugu kao DEGRADED.' : error.message;
+        return Response.json({
+          error: `Direktni Nemotron (HTTP ${error.statusCode ?? '?'}): ${reason}`,
+          status: 'PROVIDER_ERROR',
+        }, { status: 502 });
+      }
+      if (!result.text.trim()) {
+        return Response.json({ error: 'Nemotron je vratio prazan odgovor (' + result.finishReason + ').' }, { status: 502 });
+      }
       return Response.json({
         mode: 'sync',
         agent: {

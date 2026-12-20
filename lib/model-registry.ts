@@ -101,6 +101,22 @@ export const STATIC_MODEL_REGISTRY: ModelDefinition[] = [
     capabilities: ['code', 'tools', 'fast'], badge: 'Hybrid',
     usedIn: ['studio'], enabled: true,
   },
+  {
+    id: 'server:z-ai/glm-5.3:free',
+    name: 'GLM 5.3 Free (Server)',
+    provider: 'server', tier: 'free', contextK: 1048,
+    capabilities: ['code', 'tools', 'reasoning', 'long-context'], badge: 'Free',
+    description: 'OpenRouter · GLM 5.3 za glavni zadatak i workere bez promjene modela',
+    usedIn: ['studio'], enabled: true,
+  },
+  {
+    id: 'server:meta/muse-glimmer-1.5',
+    name: 'Meta Muse Glimmer 1.5 30B (Server)',
+    provider: 'server', tier: 'paid', contextK: 1048,
+    capabilities: ['code', 'tools', 'reasoning', 'long-context'], badge: 'Hybrid',
+    description: 'OpenRouter · glavni agent Muse Glimmer 1.5, pomoćnik DeepSeek 1017 po potrebi',
+    usedIn: ['studio'], enabled: true,
+  },
   // Direct Studio comparison — no server orchestration.
   {
     id: 'recursive/flint-v1.1:free',
@@ -171,7 +187,7 @@ export const STATIC_MODEL_REGISTRY: ModelDefinition[] = [
     capabilities: ['chat', 'code', 'reasoning', 'tools'],
     badge: '100% Besplatno',
     description: 'NVIDIA flagship model — orkestracija, arhitektura i kod',
-    usedIn: ['chat'],
+    usedIn: ['chat', 'studio'],
     enabled: true,
   },
   {
@@ -352,7 +368,8 @@ export function getChatModels(registry: ModelDefinition[] = STATIC_MODEL_REGISTR
 }
 
 export function getStudioModels(registry: ModelDefinition[] = STATIC_MODEL_REGISTRY): ModelDefinition[] {
-  return registry.filter((m) => m.enabled && m.usedIn.includes('studio') && isServerModel(m.id));
+  return registry.filter((m) => m.enabled && m.usedIn.includes('studio') && (isServerModel(m.id) || isDirectStudioModel(m.id)))
+    .map(m => isDirectStudioModel(m.id) ? { ...m, name: 'Nemotron 3 Ultra 550B (Direktno)', badge: 'OpenRouter · Free', description: 'Izravno bez orkestratora, alata i provjera' } : m);
 }
 
 export function isServerModel(id: string): boolean {
@@ -365,5 +382,5 @@ export function formatContextSize(contextK: number): string {
 }
 
 export function isDirectStudioModel(id: string): boolean {
-  return false;
+  return id === 'nvidia/nemotron-3-ultra-550b-a55b:free';
 }

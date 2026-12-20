@@ -12,6 +12,7 @@
     "@ai-sdk/devtools": "^1.0.84",
     "@ai-sdk/openai": "^3.0.10",
     "@ai-sdk/react": "^4.0.186",
+    "@monaco-editor/react": "^4.7.0",
     "ai": "^6.0.35",
     "next": "16.1.2",
     "react": "19.2.3",

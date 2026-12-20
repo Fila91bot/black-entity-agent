@@ -6,9 +6,24 @@ import remarkGfm from 'remark-gfm';
 import { useState, useRef, useEffect } from 'react';
 import { useModelRegistry } from '@/hooks/useModelRegistry';
 import ModelSelector from '@/components/ModelSelector';
-import { getModelById } from '@/lib/model-registry';
+import dynamic from 'next/dynamic';
+
+const StudioCodeEditor = dynamic(() => import('@/components/StudioCodeEditor'), { ssr: false });
+import { getModelById, isDirectStudioModel } from '@/lib/model-registry';
+
+const runLabels: Record<string, string> = {
+  VERIFIED: 'Dovršeno',
+  VERIFICATION_FAILED: 'Provjera nije prošla',
+  PARTIAL: 'Model je prekinuo odgovor',
+  PROVIDER_ERROR: 'Greška pružatelja modela',
+  STEP_LIMIT: 'Dosegnut limit koraka',
+  STARTUP_ERROR: 'Greška pri pokretanju',
+  UNKNOWN: 'Završetak nepotvrđen',
+};
 
 interface GeneratedAgent {
+  run_id?: string;
+  status?: string;
   agentName: string;
   role: string;
   tagline: string;
@@ -192,6 +207,7 @@ export default function Home() {
 
   const [studioPrompt, setStudioPrompt] = useState('');
   const [specialization, setSpecialization] = useState('fullstack');
+  const directStudio = isDirectStudioModel(selectedStudioModel);
   const [isGeneratingAgent, setIsGeneratingAgent] = useState(false);
   const [generatedAgent, setGeneratedAgent] = useState<GeneratedAgent | null>(null);
   const [studioError, setStudioError] = useState<string | null>(null);
@@ -262,13 +278,14 @@ export default function Home() {
     setAttachments([]);
   };
 
-  const fetchStudioResult = async () => {
+  const fetchStudioResult = async (id: string) => {
     try {
-      const res = await fetch('/api/studio/result', { cache: 'no-store' });
+      const res = await fetch('/api/studio/result?run_id=' + encodeURIComponent(id), { cache: 'no-store' });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         throw new Error(data.error || `Greška dohvaćanja rezultata: ${res.status}`);
       }
+      if (data.run_id !== id) throw new Error('Rezultat pripada drugom zadatku.');
       setGeneratedAgent(data as GeneratedAgent);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -278,15 +295,24 @@ export default function Home() {
     }
   };
 
-  const pollStudioStatus = () => {
+  const pollStudioStatus = (id: string) => {
     stopPolling();
     let consecutiveFailures = 0;
     const MAX_POLL_FAILURES = 5;
 
+    let pending = false;
     pollTimerRef.current = setInterval(async () => {
+      if (pending) return;
+      pending = true;
       try {
-        const res = await fetch('/api/studio/status', { cache: 'no-store' });
+        const res = await fetch('/api/studio/status?run_id=' + encodeURIComponent(id), { cache: 'no-store' });
         const data = await res.json().catch(() => ({}));
+        if (res.status === 409 || (res.ok && data.run_id !== id)) {
+          stopPolling();
+          setStudioError('Drugi je zadatak zamijenio ovaj rezultat.');
+          setIsGeneratingAgent(false);
+          return;
+        }
         if (!res.ok) {
           consecutiveFailures += 1;
           if (consecutiveFailures >= MAX_POLL_FAILURES) {
@@ -302,7 +328,7 @@ export default function Home() {
         }
         if (data?.agent && data.agent.running === false) {
           stopPolling();
-          await fetchStudioResult();
+          await fetchStudioResult(id);
         }
       } catch {
         consecutiveFailures += 1;
@@ -311,6 +337,8 @@ export default function Home() {
           setStudioError('Izgubljena veza sa serverom ili SSH tunelom. Provjeri tunel i pokušaj ponovno.');
           setIsGeneratingAgent(false);
         }
+      } finally {
+        pending = false;
       }
     }, 4000);
   };
@@ -348,7 +376,7 @@ export default function Home() {
       }
 
       if (data.mode === 'async' && data.started) {
-        pollStudioStatus();
+        pollStudioStatus(data.run_id);
         return;
       }
 
@@ -369,10 +397,15 @@ export default function Home() {
     setLiveLogTail([]);
   };
 
-  const copyToClipboard = (text: string) => {
-    navigator.clipboard.writeText(text);
-    setCopiedCode(true);
-    setTimeout(() => setCopiedCode(false), 2000);
+  const copyToClipboard = async (text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedCode(true);
+      setTimeout(() => setCopiedCode(false), 2000);
+    } catch {
+      setCopiedCode(false);
+      window.alert('Kopiranje nije uspjelo. Označi kod u editoru i kopiraj ga ručno.');
+    }
   };
 
   const QUICK_TEMPLATES = [
@@ -445,10 +478,10 @@ export default function Home() {
           <div className="max-w-3xl w-full mx-auto px-6 py-10 flex flex-col items-center gap-10">
             {!showResult && (
               <div className="gw-build-stage">
-                <BuildRing litCount={isGeneratingAgent || generatedAgent ? ringLit : 0} stepLabel={isGeneratingAgent ? BUILD_STEPS[ringStepIdx] : 'spremno'} />
+                <BuildRing litCount={isGeneratingAgent || generatedAgent ? ringLit : 0} stepLabel={isGeneratingAgent ? (directStudio ? 'generiranje' : BUILD_STEPS[ringStepIdx]) : 'spremno'} />
                 <div style={{ fontFamily: 'var(--font-mono)', fontSize: 12.5, color: 'var(--ink-muted)', textAlign: 'center', maxWidth: 420 }}>
                   {isGeneratingAgent
-                    ? <>Agent stvarno radi na serveru — <b style={{ color: 'var(--ink)' }}>{BUILD_STEPS[ringStepIdx]}</b>. Ovo može trajati od par minuta do preko sat vremena, ovisno o zadatku.</>
+                    ? directStudio ? 'Nemotron generira odgovor preko OpenRoutera. Build i testovi se ne pokreću.' : <>Agent stvarno radi na serveru — <b style={{ color: 'var(--ink)' }}>{BUILD_STEPS[ringStepIdx]}</b>. Ovo može trajati od par minuta do preko sat vremena, ovisno o zadatku.</>
                     : 'Opiši agenta ispod i pritisni Generiraj agenta.'}
                 </div>
 
@@ -483,9 +516,14 @@ export default function Home() {
                     <div className="flex items-center gap-2">
                       <h2>{generatedAgent.agentName}</h2>
                       <span className="gw-pill-tag">
-                        {generatedAgent.source === 'direct' ? 'direct · neprovjereno' : generatedAgent.verificationFailed ? 'agent · provjera NIJE prošla' : 'agent · gotovo'}
+                        {generatedAgent.source === 'direct' ? 'direct · neprovjereno' : generatedAgent.source !== 'server' ? 'neprovjereno' : generatedAgent.verificationFailed ? 'provjera NIJE prošla' : generatedAgent.verificationPassed ? 'provjereno' : 'provjera nepotvrđena'}
                       </span>
                     </div>
+                    {generatedAgent.run_id && (
+                      <p className="gw-eyebrow" title={generatedAgent.run_id}>
+                        {runLabels[generatedAgent.status ?? 'UNKNOWN'] ?? runLabels.UNKNOWN} · {generatedAgent.run_id.slice(0, 10)}
+                      </p>
+                    )}
                     <p style={{ fontSize: 12.5, color: 'var(--ember-bright)', margin: '4px 0 0', fontWeight: 500 }}>{generatedAgent.role}</p>
                     <p style={{ fontSize: 12.5, color: 'var(--ink-muted)', margin: '4px 0 0' }}>{generatedAgent.tagline}</p>
                   </div>
@@ -537,7 +575,7 @@ export default function Home() {
                         {copiedCode ? 'Copied' : 'Copy code'}
                       </button>
                     </div>
-                    <pre className="gw-code-body">{generatedAgent.fullCode}</pre>
+                    <StudioCodeEditor code={generatedAgent.fullCode} source={generatedAgent.source} />
                   </div>
                 )}
 
@@ -551,7 +589,7 @@ export default function Home() {
             )}
 
             <div className="gw-spec-card w-full">
-              <div className="gw-eyebrow">AI arhitekt · orkestrator</div>
+              <div className="gw-eyebrow">{directStudio ? 'Direktno · bez orkestratora' : 'AI arhitekt · orkestrator'}</div>
               <h2 style={{ fontFamily: 'var(--font-display)', fontSize: 20, fontWeight: 700, margin: '0 0 14px' }}>
                 Izradi specijaliziranog agenta
               </h2>
@@ -568,7 +606,7 @@ export default function Home() {
                   />
                 </div>
 
-                <div>
+                {!directStudio && <div>
                   <label className="gw-field-label">Kategorija / domena</label>
                   <select value={specialization} onChange={(e) => setSpecialization(e.target.value)} className="gw-select">
                     <option value="database">Database &amp; SQL Optimization</option>
@@ -578,7 +616,7 @@ export default function Home() {
                     <option value="devops">DevOps, Docker &amp; CI/CD</option>
                     <option value="fullstack">Full-Stack Development</option>
                   </select>
-                </div>
+                </div>}
 
                 <div className="flex flex-wrap gap-1.5 pt-1">
                   {QUICK_TEMPLATES.map((t) => (

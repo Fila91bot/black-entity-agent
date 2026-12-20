@@ -1,6 +1,7 @@
 package main
 
 import (
+	"agent-orchestrator/internal/runstate"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -75,10 +76,12 @@ var apiEndpoint = func() string {
 // Build tab ne može pokrenuti neki skupi model koji nisi odobrio. Dodaj ovdje
 // novi model ako ga želiš omogućiti.
 var allowedModels = map[string]bool{
+	glmFreeModel:                         true,
 	"nvidia/nemotron-3.5-lightning:free": true,
 	"deepseek/deepseek-v4.1-flash-1017":  true,
 	"deepseek/deepseek-v4.1-flash-1214":  true,
 	defaultModel:                         true,
+	"meta/muse-glimmer-1.5":              true,
 	"anthropic/claude-sonnet-5.5":        true,
 	"anthropic/claude-opus-5.5":          true,
 }
@@ -99,9 +102,13 @@ func extractModel(goal string) (string, string) {
 }
 
 // Workeri koriste zaseban model.
+const glmFreeModel = "z-ai/glm-5.3:free"
 const workerFallback = "openrouter/free"
 
 func modelForRole(role string) string {
+	if modelName == glmFreeModel {
+		return glmFreeModel
+	}
 	if modelName == "deepseek/deepseek-v4.1-flash-1017" || modelName == "deepseek/deepseek-v4.1-flash-1214" {
 		return "openai/gpt-oss-120b"
 	}
@@ -318,7 +325,7 @@ func runBoardTool(name string, rawArgs string) (string, bool) {
 
 	switch name {
 	case "list_tasks":
-		return taskSummary(tasks), true
+		return commandBoard() + "\n\n" + taskSummary(tasks), true
 
 	case "create_task":
 		var args createTaskArgs
@@ -620,8 +627,7 @@ func nodeScriptExists(projectDir, script string) bool {
 	if err := json.Unmarshal(data, &pkg); err != nil {
 		return false
 	}
-	_, ok := pkg.Scripts[script]
-	return ok
+	return strings.TrimSpace(pkg.Scripts[script]) != ""
 }
 
 type verifyStepResult struct {
@@ -645,6 +651,9 @@ func runVerificationStep(dir, label, program string, soft bool, args ...string) 
 	} else if err != nil {
 		status = "FAIL"
 		passed = false
+	}
+	if !passed && err != nil {
+		out = append([]byte(err.Error()+"\n"), out...)
 	}
 	return verifyStepResult{
 		Passed: passed,
@@ -698,8 +707,7 @@ func runVerification(projectDir string) (bool, string) {
 		results = append(results, runVerificationStep(root, p+"go build ./...", "go", false, "build", "-o", os.DevNull, "./..."))
 		results = append(results, runVerificationStep(root, p+"go vet ./...", "go", false, "vet", "./..."))
 		results = append(results, autoGofmtStep(root, p))
-		// go test: testovi NISU obavezni, ali ako postoje, moraju proći
-		// (bez test datoteka go test samo javi "no test files" i prođe).
+		// Oba Go testa moraju se izvršiti i provjeriti implementaciju.
 		results = append(results, requiredGoTests(root, p))
 		// pokretanje programa s --help + nekorištene funkcije
 		results = append(results, extraGoChecks(root, p)...)
@@ -819,27 +827,11 @@ func isCommandAllowed(args executeCommandArgs) bool {
 		if len(args.Args) == 0 {
 			return false
 		}
-		switch args.Args[0] {
-		case "test", "build", "vet", "fmt":
-		case "list":
-			// Čisto čitanje (ne mijenja ništa na disku ni u modulu) - modelu
-			// treba da provjeri koje verzije paketa STVARNO postoje prije
-			// nego ih upiše u go.mod (vidjeli smo uživo da pogađanje verzije
-			// bez ovoga zna potrošiti nekoliko koraka na "unknown revision").
-		case "mod":
-			// go mod tidy/download popravljaju go.sum za vanjske pakete - bez
-			// ovoga nijedan projekt s ne-stdlib ovisnostima nema legalan način
-			// proći go build/test (sandbox ima izlazni pristup proxy.golang.org,
-			// potvrđeno ručno prije ovog dodatka).
-			if len(args.Args) < 2 {
+		if args.Args[0] == "mod" {
+			if len(args.Args) < 2 || !commandMember(goModCommands, args.Args[1]) {
 				return false
 			}
-			switch args.Args[1] {
-			case "tidy", "download", "verify":
-			default:
-				return false
-			}
-		default:
+		} else if !commandMember(goCommands, args.Args[0]) {
 			return false
 		}
 		for _, arg := range args.Args[1:] {
@@ -849,7 +841,7 @@ func isCommandAllowed(args executeCommandArgs) bool {
 		}
 	case "gofmt":
 		for _, arg := range args.Args {
-			if arg != "-l" && arg != "-d" && arg != "." {
+			if !commandMember(gofmtCommands, arg) {
 				return false
 			}
 		}
@@ -857,9 +849,7 @@ func isCommandAllowed(args executeCommandArgs) bool {
 		if len(args.Args) == 0 {
 			return false
 		}
-		switch args.Args[0] {
-		case "install", "ci", "run", "run-script", "test", "list", "ls", "outdated", "audit", "view", "--version":
-		default:
+		if !commandMember(npmCommands, args.Args[0]) {
 			return false
 		}
 		for _, arg := range args.Args[1:] {
@@ -871,9 +861,7 @@ func isCommandAllowed(args executeCommandArgs) bool {
 		if len(args.Args) == 0 {
 			return false
 		}
-		switch args.Args[0] {
-		case "next", "tsc", "jest", "playwright", "eslint", "prettier", "--version":
-		default:
+		if !commandMember(npxCommands, args.Args[0]) {
 			return false
 		}
 	case "mkdir":
@@ -885,8 +873,10 @@ func isCommandAllowed(args executeCommandArgs) bool {
 				return false
 			}
 		}
-	case "ls", "cat", "grep", "wc", "find", "echo":
 	default:
+		if commandMember(simpleCommands, args.Program) {
+			break
+		}
 		// Agent zna sam izgraditi vlastiti CLI (go build -o X) ali ga prije
 		// ovoga nikad nije mogao i POKRENUTI - "provjera" je bila samo
 		// uspješan build, ne stvarno izvršavanje. Dopuštamo TOČNO jedan
@@ -900,9 +890,7 @@ func isCommandAllowed(args executeCommandArgs) bool {
 		if len(args.Args) != 1 {
 			return false
 		}
-		switch args.Args[0] {
-		case "--help", "-h", "--version", "-v":
-		default:
+		if !commandMember(binaryHelpCommands, args.Args[0]) {
 			return false
 		}
 	}
@@ -1851,6 +1839,7 @@ Ne delegiraj dalje i ne mijenjaj ploču ni README. Library: samo library_cat i l
 	if spec, err := os.ReadFile(filepath.Join(workspaceDir, "project", "README.md")); err == nil {
 		*messages[0].Content += "\nZAKLJUČANA SPECIFIKACIJA (ne mijenjaj):\n" + string(spec)
 	}
+
 	var result string
 	for step := 1; step <= maxWorkerSteps; step++ {
 		if step == maxWorkerSteps-workerFinishWarningSteps {
@@ -1858,7 +1847,7 @@ Ne delegiraj dalje i ne mijenjaj ploču ni README. Library: samo library_cat i l
 		}
 		compactHistory(messages)
 		resp, err := callModelWithRetry(client, apiKey, workerModel, messages, workerToolsSchema(), fmt.Sprintf("Podagent %s korak %d", task.ID, step))
-		if err != nil && workerModel != workerFallback {
+		if err != nil && workerModel != workerFallback && modelName != glmFreeModel {
 			fmt.Printf("[worker fallback %s] %s\n", task.ID, workerFallback)
 			workerModel = workerFallback
 			for i := range messages {
@@ -1932,8 +1921,8 @@ const environmentRules = `PRAVILA OKRUŽENJA (strogo, server odbija sve ostalo -
 - Testne datoteke i mape stvaraj unutar samih testova (u Go-u t.TempDir()), nikad kao stvarne mape u project/.
 - NE gradi izvršne datoteke (go build -o ...). Za provjeru je dovoljan go build ./... . Orchestrator na kraju ionako SAM briše sve izvršne/binarne datoteke iz project/, jer korisnik dobiva samo izvorni kod.
 - Orchestrator na kraju SAM pokreće go build/vet/test i npm install/build/lint/test na cijelom project/ stablu, a Go kod SAM formatira (gofmt -w) - na formatiranje i zadnji prazan red u datoteci ne troši korake. Rezultat te provjere odlučuje je li zadatak gotov, ne tvoja tvrdnja.
-- Uz to orchestrator SAM provjerava još tri stvari (ne moraš ih ti pokretati): (1) svaki Go program (package main) izgradi izvan project/ i pokrene s --help — pad/panic znači neuspjeh; (2) svaka putanja koju README ili drugi .md spominje (npr. config.yaml.example, cmd/app, internal/x) mora stvarno postojati; (3) svaka napisana funkcija mora biti negdje pozvana iz programa — testovi se ne računaju. Zato ne piši funkcije "za kasnije": što napišeš, to i poveži, a što ne treba, ne piši.
-- Testovi su obavezni. Moraju dokazati funkcionalnost i proći.
+- Uz to orchestrator SAM provjerava još tri stvari (ne moraš ih ti pokretati): (1) svaki Go program (package main) izgradi izvan project/ i pokrene s --help — --help mora ispisati upute i završiti kodom 0 unutar 3 s, prije inicijalizacije servisa; (2) svaka putanja koju README ili drugi .md spominje (npr. config.yaml.example, cmd/app, internal/x) mora stvarno postojati; (3) svaka napisana funkcija mora biti negdje pozvana iz programa — testovi se ne računaju. Zato ne piši funkcije "za kasnije": što napišeš, to i poveži, a što ne treba, ne piši.
+- Testovi su obavezni. U Go testovima TestFlow i TestFunctions pozovi implementaciju i provjeri rezultat stvarnom tvrdnjom u svakom testu.
 - ISPORUKA = FUNKCIONALAN, UPOTREBLJIV PROGRAM, ne predložak ni kostur. Sitnice smiju ostati, ali svaka značajka koju program nudi mora stvarno raditi. Ne troši korake na akademsko savršenstvo. Ako nešto ne stigneš, prijavi nedovršeni zahtjev. Ne uklanjaj zahtjeve.
 - STRUKTURA PROJEKTA: kad jednom odlučiš strukturu (mape, datoteke, paketi, naredbe), strogo je se drži. Mijenjaj je SAMO ako (a) nedostaje nešto neophodno za korisnikov zadatak ili (b) otkriješ jednostavniji/ispravniji način. Prije SVAKE takve izmjene pogledaj "[preostalo koraka: N]" uz zadnji rezultat alata i procijeni koliko koraka izmjena traži; izvedi je samo ako i nakon nje ostaju barem 3 koraka rezerve za ispravak grešaka. Inače zadrži postojeću strukturu.
 - KORACI PRI KRAJU (glavni agent; podagent dobiva isto upozorenje kad ostane 8): kad ostane 25 koraka dobit ćeš UPOZORENJE O KORACIMA - tada procijeni koliko ti treba do kraja i, ako ne stane, hitno nađi jednostavnije rješenje koje stane, bez mijenjanja smisla i funkcionalnosti potrebne za rad. Kad ostane 15 koraka, orchestrator sam pokreće završnu provjeru; od tada samo popravljaš greške.
@@ -2134,6 +2123,9 @@ func tokenStat(n *int) string {
 
 func callModel(client *http.Client, apiKey, model string, messages []ChatMessage, tools []ToolDef) (ChatResponse, error) {
 	var out ChatResponse
+	if len(tools) > 0 {
+		messages = withCommandBoard(messages)
+	}
 	reqBody := ChatRequest{
 		Model:    model,
 		Messages: messages,
@@ -2179,7 +2171,7 @@ func callModel(client *http.Client, apiKey, model string, messages []ChatMessage
 	if err := json.Unmarshal(body, &out); err != nil {
 		return out, err
 	}
-	if strings.HasPrefix(model, "nvidia/nemotron-3-ultra-") && len(out.Choices) > 0 {
+	if len(tools) > 0 && strings.HasPrefix(model, "nvidia/nemotron-3-ultra-") && len(out.Choices) > 0 {
 		m := out.Choices[0].Message
 		fmt.Printf("[reasoning] returned=%t provider=%q finish=%q messages=%d request_bytes=%d input=%s output=%s reasoning_tokens=%s max_tokens=%d\n", len(m.ReasoningDetails) > 0 || m.Reasoning != "", out.Provider, out.Choices[0].FinishReason, len(messages), len(payload), tokenStat(out.Usage.PromptTokens), tokenStat(out.Usage.CompletionTokens), tokenStat(out.Usage.CompletionDetails.ReasoningTokens), reqBody.MaxCompletionTokens)
 	}
@@ -2243,16 +2235,18 @@ func finalCleanup(projectDir string) {
 	}
 }
 
-// abortTask se poziva kad zadatak mora stati prije nego je gotov (model
-// nedostupan, stalno prazni odgovori). Prije se proces samo ugasio bez
-// "Finalna verifikacija" retka, pa je Next.js sučelje to prikazivalo kao
-// normalan rezultat. Sad UVIJEK ispišemo jasan redak o neuspjehu (koji
-// /api/studio/result prepoznaje) i izvještaj o trenutnom stanju koda.
-func abortTask(projectDir, reason string) {
-	_, report := runVerification(projectDir)
+// Zabilježi prekid modela zasebno od rezultata provjere dostupnog projekta.
+func abortTask(projectDir, status, reason string) {
+	passed, report := (&workflow{root: projectDir}).verify()
+	var checked *bool
+	goRoots, nodeRoots := findProjectRoots(projectDir)
+	if len(goRoots)+len(nodeRoots) > 0 {
+		checked = &passed
+	}
 	finalCleanup(projectDir)
+	saveOutcome(status, checked)
 	fmt.Printf("ZADATAK PREKINUT: %s\n", reason)
-	fmt.Printf("\n--- Finalna verifikacija: NIJE PROŠLA (zadatak prekinut prije kraja) ---\n%s\n", report)
+	fmt.Printf("\n--- Zadatak prekinut, rezultati provjere u nastavku ---\n%s\n", report)
 	os.Exit(1)
 }
 
@@ -2260,13 +2254,41 @@ func abortTask(projectDir, reason string) {
 // očistiti workspace...). I tada ispisujemo redak o neuspjehu da sučelje ne
 // bi prikazalo STARI rezultat iz workspace/project kao da je novi.
 func startupFail(reason string) {
+	saveOutcome("STARTUP_ERROR", nil)
 	fmt.Fprintln(os.Stderr, reason)
 	fmt.Printf("ZADATAK NIJE POKRENUT: %s\n", reason)
 	fmt.Println("\n--- Finalna verifikacija: NIJE PROŠLA (orchestrator se nije pokrenuo) ---")
 	os.Exit(1)
 }
 
+var currentRun runstate.State
+
+func saveOutcome(status string, passed *bool) {
+	if status != "VERIFIED" && passed != nil && *passed {
+		passed = nil
+	}
+	currentRun.Status = status
+	currentRun.Passed = passed
+	if err := currentRun.Save("."); err != nil {
+		fmt.Fprintln(os.Stderr, "run.json:", err)
+	}
+	fmt.Printf("[RUN] %s %s\n", currentRun.ID, status)
+}
+
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "--internal-auditor" && os.Getenv("AUDIT_CHILD") == "1" {
+		if err := auditChild(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
+	currentRun = runstate.New()
+	if id := os.Getenv("STUDIO_RUN_ID"); id != "" {
+		currentRun.ID = id
+		os.Unsetenv("STUDIO_RUN_ID")
+	}
+	saveOutcome("RUNNING", nil)
 	apiKey := os.Getenv("OPENROUTER_API_KEY")
 	if apiKey == "" {
 		startupFail("Nema OPENROUTER_API_KEY u okruženju.")
@@ -2315,6 +2337,8 @@ func main() {
 		startupFail(fmt.Sprintf("Greška workspace: %v", err))
 	}
 
+	currentRun.Ready = true
+	saveOutcome("RUNNING", nil)
 	systemPrompt := `Ti si glavni razvojni agent. Odgovoran si za cijelu isporuku. Radi sam ili delegiraj kada to koristi projektu.
 1. PRIPREMA: README, arhitektura, modul i zajednički ugovori. Istraži samo nepoznato.
 2. PLAN: save_plan, task board, scope, naredbe, kriteriji i ovisnosti.
@@ -2350,6 +2374,13 @@ Faze su smjernice, ne ritual. Checkpoint je opcionalan. Pripremi konfiguraciju i
 		modelName = requested
 	}
 	fmt.Printf("Model: %s\n", modelName)
+	audit, err := invokeAudit(auditInput{Phase: "criteria", Goal: goal, RunID: currentRun.ID})
+	if err != nil {
+		startupFail("Auditor: " + err.Error())
+	}
+	auditCriteria = audit.Criteria
+	fmt.Println(auditBoard())
+
 	profile := newNemotronProfile(modelName, goal)
 	if profile != nil {
 		systemPrompt = "Deliver exactly the requested artifact. Distinguish an audit tool from an application being audited. Choose the simplest adequate architecture.\n" + systemPrompt
@@ -2367,7 +2398,7 @@ Faze su smjernice, ne ritual. Checkpoint je opcionalan. Pripremi konfiguraciju i
 		if err != nil {
 			startupFail("Skill catalog: " + err.Error())
 		}
-		*messages[0].Content += "\nMandatory rules: validate inputs, paths and permissions; protect secrets; dry-run must not mutate; use isolated temporary test data; verify the main flow and functions with real assertions (Go: TestFlow and TestFunctions); never hide failures or remove requirements.\nAvailable skills (load relevant instructions with read_skill before the corresponding work; do not reload without a reason):\n" + catalog + "\n" + w.status()
+		*messages[0].Content += "\nMandatory rules: validate inputs, paths and permissions; protect secrets; dry-run must not mutate; use isolated temporary test data; test a normal README example through the actual CLI parser or HTTP handler and assert the user-visible result, not just status. Every Go executable must print --help and exit 0 before startup. Verify functions with real assertions (Go: TestFlow and TestFunctions); never hide failures or remove requirements.\nAvailable skills (load relevant instructions with read_skill before the corresponding work; do not reload without a reason):\n" + catalog + "\n" + w.status()
 		fmt.Println("[WORKFLOW] Nemotron skill catalog loaded; bodies on demand")
 	} else {
 		for _, name := range []string{"radni-tok-prije-isporuke", "kvaliteta-i-sigurnost"} {
@@ -2458,7 +2489,7 @@ Faze su smjernice, ne ritual. Checkpoint je opcionalan. Pripremi konfiguraciju i
 			var err error
 			resp, err = callModelWithRetry(client, apiKey, modelName, messages, tools, fmt.Sprintf("Korak %d", step))
 			if err != nil {
-				abortTask(projectDir, fmt.Sprintf("model nije dostupan na koraku %d: %s", step, shorten(err.Error(), 600)))
+				abortTask(projectDir, "PROVIDER_ERROR", fmt.Sprintf("model nije dostupan na koraku %d: %s", step, shorten(err.Error(), 600)))
 			}
 			m := resp.Choices[0].Message
 			if len(m.ToolCalls) > 0 || strings.TrimSpace(m.Content) != "" {
@@ -2466,7 +2497,7 @@ Faze su smjernice, ne ritual. Checkpoint je opcionalan. Pripremi konfiguraciju i
 			}
 			fmt.Fprintf(os.Stderr, "Korak %d: prazan odgovor modela (finish_reason=%q)\n", step, resp.Choices[0].FinishReason)
 			if emptyAttempt >= maxEmptyRetries {
-				abortTask(projectDir, fmt.Sprintf("model %d puta zaredom nije vratio ni alat ni tekst (finish_reason=%q)", maxEmptyRetries+1, resp.Choices[0].FinishReason))
+				abortTask(projectDir, "PARTIAL", fmt.Sprintf("model %d puta zaredom nije vratio ni alat ni tekst (finish_reason=%q)", maxEmptyRetries+1, resp.Choices[0].FinishReason))
 			}
 			emptyAttempt++
 			time.Sleep(2 * time.Second)
@@ -2517,7 +2548,12 @@ Faze su smjernice, ne ritual. Checkpoint je opcionalan. Pripremi konfiguraciju i
 		// project/ stablu (ovo je ujedno i rješenje za worker/glavni-agent
 		// konflikt: provjera uvijek gleda cijelo stablo, bez obzira tko je
 		// što pisao) i ne dopušta isporuku kao "gotov" dok to ne prođe.
-		passed, report := w.verify()
+		passed, report, uncertain := auditedVerify(w, goal)
+		if uncertain {
+			saveOutcome("VERIFICATION_FAILED", nil)
+			fmt.Println(report)
+			return
+		}
 		if passed {
 			if err := libraryArchive(projectDir, report); err != nil {
 				fmt.Println("[LIBRARY] Preskočeno:", err)
@@ -2525,6 +2561,7 @@ Faze su smjernice, ne ritual. Checkpoint je opcionalan. Pripremi konfiguraciju i
 				fmt.Println("[LIBRARY] Katalog ažuriran")
 			}
 			finalCleanup(projectDir)
+			saveOutcome("VERIFIED", &passed)
 			fmt.Println(msg.Content)
 			fmt.Printf("\n--- Finalna verifikacija: PROŠLA ---\n%s\n", report)
 			return
@@ -2533,6 +2570,7 @@ Faze su smjernice, ne ritual. Checkpoint je opcionalan. Pripremi konfiguraciju i
 		repairRound++
 		if repairRound > maxRepairRounds {
 			finalCleanup(projectDir)
+			saveOutcome("VERIFICATION_FAILED", &passed)
 			fmt.Printf("ZADATAK NIJE PROŠAO FINALNU VERIFIKACIJU nakon %d pokušaja popravka.\n", maxRepairRounds)
 			fmt.Println("Zadnji tekstualni odgovor modela:\n" + msg.Content)
 			fmt.Printf("\n--- Finalna verifikacija: NIJE PROŠLA ---\n%s\n", report)
@@ -2542,7 +2580,7 @@ Faze su smjernice, ne ritual. Checkpoint je opcionalan. Pripremi konfiguraciju i
 		messages = append(messages, ChatMessage{
 			Role: "user",
 			Content: strPtr(fmt.Sprintf(
-				"Tvrdiš da je zadatak gotov, ali orchestrator je sam, neovisno o tebi, pokrenuo finalne build/test provjere na cijelom project/ stablu i NISU PROŠLE (pokušaj popravka %d/%d):\n\n%s\n\nPopravi STVARNE greške iz izvještaja iznad prije nego ponovno kažeš da je gotovo. Ne javljaj da je gotovo dok provjere stvarno ne prođu.",
+				"Završna kontrola nije prošla. Ispravi samo dokazane nedostatke (pokušaj popravka %d/%d):\n\n%s\n\nPopravi STVARNE greške iz izvještaja iznad prije nego ponovno kažeš da je gotovo. Ne javljaj da je gotovo dok provjere stvarno ne prođu.",
 				repairRound, maxRepairRounds, report)),
 		})
 	}
@@ -2557,6 +2595,7 @@ Faze su smjernice, ne ritual. Checkpoint je opcionalan. Pripremi konfiguraciju i
 		status = "NIJE PROŠLA"
 	}
 	finalCleanup(projectDir)
+	saveOutcome("STEP_LIMIT", &passed)
 	fmt.Println("Dosegnut maksimalan broj koraka bez konačnog odgovora modela.")
 	fmt.Printf("\n--- Finalna verifikacija: %s ---\n%s\n", status, report)
 }
@@ -2569,12 +2608,10 @@ Faze su smjernice, ne ritual. Checkpoint je opcionalan. Pripremi konfiguraciju i
 //   2. putanje koje README/dokumentacija spominju stvarno postoje,
 //   3. svaka napisana funkcija ima dio koda koji je poziva (nema "mrtvih"
 //      funkcija koje je model napisao i zaboravio povezati).
-// Testovi (go test) ostaju neobavezni — ali ako postoje, moraju proći.
+// Go testovi su obavezni.
 
 const (
-	// smokeRunTimeout - koliko dugo čekamo da program s --help završi. Ako
-	// radi dulje (npr. web server koji ignorira --help i samo se pokrene),
-	// to prihvaćamo kao "pokrenuo se i radi" i ugasimo ga.
+	// --help mora završiti bez pokretanja servisa.
 	smokeRunTimeout = 3 * time.Second
 	// smokeMaxPrograms - najviše toliko main paketa po modulu pokrećemo.
 	smokeMaxPrograms = 5
@@ -2820,9 +2857,6 @@ func looksLikeCrash(out string) bool {
 
 // runSmokeStep izgradi jedan main paket u privremenu mapu (IZVAN project/,
 // pa nikakva binarka ne ostaje u isporuci) i pokrene ga s --help.
-//   - pad / panic  -> FAIL
-//   - bilo koji izlazni kod bez pada (i 0 i npr. 2 od flag paketa) -> OK
-//   - radi dulje od smokeRunTimeout (npr. server) -> OK, ugasimo ga
 func runSmokeStep(root, prefix, relDir string) verifyStepResult {
 	pkg := "./" + relDir
 	if relDir == "." {
@@ -2832,7 +2866,7 @@ func runSmokeStep(root, prefix, relDir string) verifyStepResult {
 
 	tmp, err := os.MkdirTemp("", "orch-smoke-")
 	if err != nil {
-		return verifyStepResult{Passed: true, Soft: true, Output: fmt.Sprintf("--- %s (PRESKOČENO) ---\nNe mogu stvoriti privremenu mapu: %v", label, err)}
+		return verifyStepResult{Passed: false, Output: fmt.Sprintf("--- %s (FAIL) ---\nNe mogu stvoriti privremenu mapu: %v", label, err)}
 	}
 	defer os.RemoveAll(tmp)
 	bin := filepath.Join(tmp, "program")
@@ -2843,11 +2877,13 @@ func runSmokeStep(root, prefix, relDir string) verifyStepResult {
 	build.Dir = root
 	if out, err := build.CombinedOutput(); err != nil {
 		// Greška builda je već prijavljena u "go build ./..." koraku.
-		return verifyStepResult{Passed: true, Soft: true, Output: fmt.Sprintf("--- %s (PRESKOČENO) ---\nProgram se ne može izgraditi (vidi go build iznad):\n%s", label, truncateCommandOutput(strings.TrimSpace(string(out)), 15, 5))}
+		return verifyStepResult{Passed: false, Output: fmt.Sprintf("--- %s (FAIL) ---\nProgram se ne može izgraditi (vidi go build iznad):\n%s", label, truncateCommandOutput(strings.TrimSpace(string(out)), 15, 5))}
 	}
 
 	runDir := filepath.Join(tmp, "run") // prazna mapa: --help ne smije ništa pisati po project/
-	_ = os.Mkdir(runDir, 0o755)
+	if err := os.Mkdir(runDir, 0o700); err != nil {
+		return verifyStepResult{Output: label + " FAIL: " + err.Error()}
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), smokeRunTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, "--help")
@@ -2861,23 +2897,18 @@ func runSmokeStep(root, prefix, relDir string) verifyStepResult {
 	text := truncateCommandOutput(strings.TrimSpace(string(out)), 25, 10)
 
 	if ctx.Err() == context.DeadlineExceeded {
-		return verifyStepResult{Passed: true, Output: fmt.Sprintf("--- %s (OK) ---\nProgram je radio dulje od %s (vjerojatno server ili čeka ulaz) i bez pada — prihvaćeno, ugašen.\n%s", label, smokeRunTimeout, text)}
+		return verifyStepResult{Output: fmt.Sprintf("--- %s (FAIL) ---\n--help nije završio unutar %s. Obradi pomoć prije pokretanja servisa ili čekanja na unos.\n%s", label, smokeRunTimeout, text)}
 	}
-	if looksLikeCrash(string(out)) {
-		return verifyStepResult{Passed: false, Output: fmt.Sprintf("--- %s (FAIL) ---\nProgram se SRUŠIO pri pokretanju s --help. Popravi uzrok pada:\n%s", label, text)}
+	if runErr != nil || looksLikeCrash(string(out)) || text == "" {
+		reason := "prazna pomoć"
+		if runErr != nil {
+			reason = runErr.Error()
+		} else if text != "" {
+			reason = "pad programa"
+		}
+		return verifyStepResult{Output: fmt.Sprintf("--- %s (FAIL) ---\n%s. Ispiši upute za --help i završi kodom 0.\n%s", label, reason, text)}
 	}
-	var exitErr *exec.ExitError
-	if errors.As(runErr, &exitErr) && !exitErr.Exited() {
-		return verifyStepResult{Passed: false, Output: fmt.Sprintf("--- %s (FAIL) ---\nProgram je prekinut signalom (%v) — vjerojatno pad.\n%s", label, runErr, text)}
-	}
-	if runErr != nil && exitErr == nil {
-		return verifyStepResult{Passed: false, Output: fmt.Sprintf("--- %s (FAIL) ---\nProgram se ne može pokrenuti: %v", label, runErr)}
-	}
-	note := ""
-	if exitErr != nil {
-		note = fmt.Sprintf("(izlazni kod %d, ali bez pada — prihvaćeno)\n", exitErr.ExitCode())
-	}
-	return verifyStepResult{Passed: true, Output: fmt.Sprintf("--- %s (OK) ---\n%s%s", label, note, text)}
+	return verifyStepResult{Passed: true, Output: fmt.Sprintf("--- %s (OK) ---\n%s", label, text)}
 }
 
 // ─── Provjera putanja iz dokumentacije ─────────────────────────────────────

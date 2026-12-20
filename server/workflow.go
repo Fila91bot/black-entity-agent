@@ -66,21 +66,74 @@ func requiredGoTests(root, prefix string) verifyStepResult {
 	cmd := exec.CommandContext(ctx, "go", "test", "-json", "-count=1", "./...")
 	cmd.Dir = root
 	out, e := cmd.CombinedOutput()
+	executed := map[string]map[string]bool{}
 	flow, functions := false, false
 	for _, line := range strings.Split(string(out), "\n") {
-		var event struct{ Action, Test string }
+		var event struct{ Action, Test, Package string }
 		if json.Unmarshal([]byte(line), &event) == nil && event.Action == "pass" && !strings.Contains(event.Test, "/") {
+			if strings.HasPrefix(event.Test, "TestFlow") || strings.HasPrefix(event.Test, "TestFunctions") {
+				if executed[event.Package] == nil {
+					executed[event.Package] = map[string]bool{}
+				}
+				executed[event.Package][event.Test] = true
+			}
 			flow = flow || strings.HasPrefix(event.Test, "TestFlow")
 			functions = functions || strings.HasPrefix(event.Test, "TestFunctions")
 		}
 	}
 	ok := e == nil && flow && functions
+	if ok {
+		if err := checkTestBodies(ctx, root, executed); err != nil {
+			ok = false
+			out = append([]byte("AST: "+err.Error()+"\n"), out...)
+		}
+	}
 	status := "FAIL"
 	if ok {
 		status = "OK"
 	}
-	return verifyStepResult{Passed: ok, Output: fmt.Sprintf("--- %sgo test (obavezni testovi: %s) ---\nTestFlow=%t TestFunctions=%t\n%s", prefix, status, flow, functions, shorten(string(out), 5000))}
+	return verifyStepResult{Passed: ok, Output: fmt.Sprintf("--- %sgo test (obavezni testovi: %s) ---\nTestFlow=%t TestFunctions=%t\n%s", prefix, status, flow, functions, goTestSummary(out, e, ok))}
 }
 func workflowTool() ToolDef {
 	return ToolDef{Type: "function", Function: ToolFunctionDef{Name: "workflow_checkpoint", Description: "Opcionalno zabilježi napredak ili odluku; reason je obavezan.", Parameters: map[string]any{"type": "object", "properties": map[string]any{"stage": map[string]any{"type": "integer"}, "reason": map[string]any{"type": "string"}}, "required": []string{"reason"}}}}
+}
+
+// Keep diagnostics from failing tests even when successful packages fill the log.
+func goTestSummary(out []byte, runErr error, ok bool) string {
+	type event struct{ Action, Package, Test, Output string }
+	var events []event
+	failed := map[string]bool{}
+	var notes, details, raw strings.Builder
+	if runErr != nil {
+		fmt.Fprintln(&notes, runErr)
+	}
+	count := 0
+	for _, line := range strings.Split(string(out), "\n") {
+		var e event
+		if json.Unmarshal([]byte(line), &e) != nil {
+			if strings.TrimSpace(line) != "" {
+				fmt.Fprintln(&raw, line)
+			}
+			continue
+		}
+		if e.Action == "pass" && e.Test != "" && !strings.Contains(e.Test, "/") {
+			count++
+		}
+		if e.Action == "fail" || e.Action == "build-fail" {
+			failed[e.Package+"\n"+e.Test] = true
+			fmt.Fprintln(&notes, "FAIL", e.Package, e.Test)
+		}
+		if e.Output != "" {
+			events = append(events, e)
+		}
+	}
+	if ok {
+		return fmt.Sprintf("Prošlo testova (bez podtestova): %d", count)
+	}
+	for _, e := range events {
+		if e.Action == "build-output" || failed[e.Package+"\n"+e.Test] {
+			details.WriteString(e.Output)
+		}
+	}
+	return shorten(notes.String(), 800) + shorten(raw.String(), 1200) + shorten(truncateCommandOutput(details.String(), 30, 15), 5000)
 }

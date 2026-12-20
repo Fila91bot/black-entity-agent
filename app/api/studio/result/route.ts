@@ -1,30 +1,8 @@
-const DASHBOARD_BASE = 'http://127.0.0.1:8091';
+import { failure, readRun, runId } from '../run';
 
 interface ServerFile {
   path: string;
   content: string;
-}
-
-async function dashboardFetch(path: string, timeoutMs = 10000) {
-  return fetch(`${DASHBOARD_BASE}${path}`, { signal: AbortSignal.timeout(timeoutMs) });
-}
-
-async function fetchResultFiles(): Promise<ServerFile[]> {
-  const res = await dashboardFetch('/api/studio/files', 15000);
-  if (!res.ok) return [];
-  const data = await res.json();
-  return Array.isArray(data?.files) ? data.files : [];
-}
-
-async function fetchResultLog(): Promise<string> {
-  try {
-    const res = await dashboardFetch('/api/studio/log', 10000);
-    if (!res.ok) return '';
-    const data = await res.json();
-    return typeof data?.log === 'string' ? data.log : '';
-  } catch {
-    return '';
-  }
 }
 
 // Najveća datoteka koju još prikazujemo kao kod (veće su gotovo uvijek
@@ -53,7 +31,7 @@ function isTestFile(path: string): boolean {
   );
 }
 
-function buildAgentResultFromFiles(allFiles: ServerFile[], log: string) {
+function buildAgentResultFromFiles(allFiles: ServerFile[], log: string, passed: unknown) {
   const skippedFiles: string[] = [];
   const files = allFiles.filter((f) => {
     const content = typeof f.content === 'string' ? f.content : '';
@@ -83,8 +61,8 @@ function buildAgentResultFromFiles(allFiles: ServerFile[], log: string) {
       ? codeFiles.map((f) => `// ─── ${f.path} ───\n\n${f.content}`).join('\n\n') + skippedNote
       : '(Orchestrator nije zapisao nijednu izvornu datoteku osim README-a/testova — provjeri log ispod.)';
 
-  const verificationPassed = /Finalna verifikacija: PROŠLA/.test(log);
-  const verificationFailed = /Finalna verifikacija: NIJE PROŠLA/.test(log) || /NIJE PROŠAO FINALNU VERIFIKACIJU/.test(log);
+  const verificationPassed = passed === true;
+  const verificationFailed = passed === false;
 
   let tagline: string;
   if (verificationFailed) {
@@ -114,30 +92,25 @@ function buildAgentResultFromFiles(allFiles: ServerFile[], log: string) {
   };
 }
 
-export async function GET() {
+export async function GET(req: Request) {
+  const id = runId(req);
+  if (!id) return Response.json({ error: 'Nedostaje valjan run_id.' }, { status: 400 });
   try {
-    const [files, log] = await Promise.all([fetchResultFiles(), fetchResultLog()]);
-
-    if (files.length === 0) {
-      return new Response(
-        JSON.stringify({
-          error: 'Orchestrator nije zapisao nijednu datoteku u workspace/project.',
-          log,
-        }),
-        { status: 404, headers: { 'Content-Type': 'application/json' } }
-      );
+    const state = await readRun('/api/status', id);
+    if (state.run_id !== id || state.agent?.running || state.status === 'RUNNING') {
+      return Response.json({ error: 'Rezultat još nije spreman.' }, { status: 409 });
     }
-
-    const result = buildAgentResultFromFiles(files, log);
-    return new Response(JSON.stringify(result), {
-      status: 200,
-      headers: { 'Content-Type': 'application/json' },
-    });
+    const [{ files }, { log }] = await Promise.all([
+      state.workspace_ready ? readRun('/api/studio/files', id) : { files: [] },
+      readRun('/api/studio/log', id),
+    ]);
+    const result = buildAgentResultFromFiles(files, log, state.status === 'VERIFIED' ? state.checks_passed : state.checks_passed === false ? false : null);
+    if (!files.length) {
+      result.agentName = 'Zadatak bez datoteka';
+      result.tagline = 'Nema datoteka za prikaz. Pogledaj zapis izvršavanja.';
+    }
+    return Response.json({ ...result, run_id: id, status: state.status ?? 'UNKNOWN' });
   } catch (e) {
-    const message = e instanceof Error ? e.message : String(e);
-    return new Response(JSON.stringify({ error: 'Ne mogu dohvatiti rezultat sa servera: ' + message }), {
-      status: 502,
-      headers: { 'Content-Type': 'application/json' },
-    });
+    return failure(e);
   }
 }

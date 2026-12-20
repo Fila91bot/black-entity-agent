@@ -9,3 +9,5 @@ description: Standard funkcionalnosti i sigurnosti.
 - Testiraj glavni tok i funkcije stvarnim tvrdnjama. U Go-u nazivi TestFlow i TestFunctions.
 - Poštuj scope i dopuštene naredbe. Prijavi prepreke izvan scopea.
 - Ne mijenjaj test da sakriješ grešku. Ne tvrdi da je provjera prošla ako nije.
+- Iz README-a uzmi tipičan korisnički primjer. U TestFlow ili npm test provedi ga kroz stvarni ulaz programa (CLI argumenti, HTTP ruta ili javna funkcija). Provjeri konkretan rezultat koji korisnik dobiva. Ako sprema podatke, ponovno ih učitaj.
+- Svaki Go program na --help ispisuje upute i odmah završava kodom 0 prije pokretanja servisa. Nakon greške popravi uzrok i ponovi isti primjer.

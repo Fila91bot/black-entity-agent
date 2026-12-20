@@ -1,6 +1,7 @@
 package main
 
 import (
+	"agent-orchestrator/internal/runstate"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -9,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 )
 
@@ -36,7 +38,10 @@ type AgentInfo struct {
 	MemPercent string `json:"memPercent"`
 }
 
+var runMu sync.RWMutex
+
 type StatusResponse struct {
+	runstate.State
 	Server  ServerInfo `json:"server"`
 	Agent   AgentInfo  `json:"agent"`
 	LogTail []string   `json:"logTail"`
@@ -173,6 +178,12 @@ func tailLines(path string, n int) []string {
 }
 
 func statusHandler(w http.ResponseWriter, r *http.Request) {
+	runMu.RLock()
+	defer runMu.RUnlock()
+	state := runstate.Read(appDir)
+	if !matchRun(w, r, state) {
+		return
+	}
 	hostname, _ := os.Hostname()
 	memTotal, memUsed := readMem()
 	diskTotal, diskUsed := readDisk("/")
@@ -184,7 +195,10 @@ func statusHandler(w http.ResponseWriter, r *http.Request) {
 		agent = AgentInfo{Running: true, PID: pid, StartedAt: started, CPUPercent: cpu, MemPercent: mem}
 	}
 
-	resp := StatusResponse{
+	if pid == 0 && state.Status == "RUNNING" {
+		state.Status = "UNKNOWN"
+	}
+	resp := StatusResponse{State: state,
 		Server: ServerInfo{
 			Hostname: hostname, UptimeHuman: readUptime(), LoadAvg: readLoadAvg(),
 			MemTotalMB: memTotal, MemUsedMB: memUsed,
@@ -202,8 +216,9 @@ func runHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if findAgentPID() > 0 {
-		http.Error(w, "agent je već aktivan — pričekaj da završi", http.StatusConflict)
+	// Studio posts server-to-server. Reject browser submissions from old dashboard tabs.
+	if r.Header.Get("Origin") != "" || r.Header.Get("Sec-Fetch-Site") != "" {
+		http.Error(w, "Zadatke pokrenite u Studiju.", http.StatusForbidden)
 		return
 	}
 	var body struct {
@@ -214,12 +229,32 @@ func runHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	runMu.Lock()
+	defer runMu.Unlock()
+	if findAgentPID() > 0 {
+		http.Error(w, "agent je već aktivan — pričekaj da završi", http.StatusConflict)
+		return
+	}
+
+	state := runstate.New()
+	if err := state.Save(appDir); err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	started := false
+	defer func() {
+		if !started {
+			state.Status = "STARTUP_ERROR"
+			_ = state.Save(appDir)
+		}
+	}()
 	logFile, err := os.Create(logPath)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
 	cmd := exec.Command(binaryPath, body.Goal)
+	cmd.Env = append(os.Environ(), "STUDIO_RUN_ID="+state.ID)
 	cmd.Dir = appDir
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
@@ -230,11 +265,12 @@ func runHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = logFile.Close()
+	started = true
 	go func() {
 		_ = cmd.Wait()
 	}()
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]any{"ok": true, "pid": cmd.Process.Pid})
+	json.NewEncoder(w).Encode(map[string]any{"ok": true, "pid": cmd.Process.Pid, "run_id": state.ID})
 }
 
 // studioContextHandler čita sve .skills/<ime>/SKILL.md datoteke iz radnog
@@ -283,7 +319,26 @@ func skipDir(name string) bool {
 // workspace/project (stvarna struktura projekta, README, kod, testovi) i
 // vraća ih kao JSON — bez prolaska kroz flattened log, pa formatiranje i
 // sadržaj ostaju neoštećeni (pravi newlineovi, uvlake itd.).
+func matchRun(w http.ResponseWriter, r *http.Request, state runstate.State) bool {
+	w.Header().Set("Cache-Control", "no-store")
+	if id := r.URL.Query().Get("run_id"); id != "" && id != state.ID {
+		http.Error(w, "Drugi zadatak je zamijenio ovaj rezultat.", http.StatusConflict)
+		return false
+	}
+	w.Header().Set("X-Run-ID", state.ID)
+	return true
+}
 func studioFilesHandler(w http.ResponseWriter, r *http.Request) {
+	runMu.RLock()
+	defer runMu.RUnlock()
+	state := runstate.Read(appDir)
+	if !matchRun(w, r, state) {
+		return
+	}
+	if state.ID != "" && (!state.Ready || findAgentPID() > 0) {
+		http.Error(w, "Projekt nije spreman", 409)
+		return
+	}
 	projectDir := filepath.Join(appDir, "workspace", "project")
 
 	type fileEntry struct {
@@ -330,6 +385,13 @@ func studioFilesHandler(w http.ResponseWriter, r *http.Request) {
 
 // studioLogHandler vraća cijeli sadržaj agent.log datoteke kao JSON {"log": "..."}.
 func studioLogHandler(w http.ResponseWriter, r *http.Request) {
+	runMu.RLock()
+	defer runMu.RUnlock()
+	state := runstate.Read(appDir)
+	if !matchRun(w, r, state) {
+		return
+	}
+
 	data, err := os.ReadFile(logPath)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -358,10 +420,6 @@ const pageHTML = `<!DOCTYPE html>
   .status-dot { display:inline-block; width:10px; height:10px; border-radius:50%; margin-right:6px; }
   .on { background:#4caf50; } .off { background:#888; }
   pre { background:#0d0d0d; padding:10px; border-radius:6px; max-height:300px; overflow:auto; font-size:12px; white-space:pre-wrap; word-break:break-all; }
-  input, button { font-family: inherit; padding:8px; border-radius:6px; border:1px solid #332121; background:#1c1313; color:#eee; }
-  input { width:70%; }
-  button { background:#c8463c; cursor:pointer; border-color:#c8463c; }
-  button:disabled { opacity:0.5; cursor:not-allowed; }
 </style>
 </head>
 <body>
@@ -375,12 +433,6 @@ const pageHTML = `<!DOCTYPE html>
       <h2>Agent</h2>
       <div id="agent-info">učitavam...</div>
     </div>
-  </div>
-  <div class="card">
-    <h2>Pokreni novi zadatak</h2>
-    <input id="goal-input" placeholder="npr. Dodaj testove za healthHandler">
-    <button id="run-btn">Pokreni</button>
-    <div id="run-msg" style="margin-top:8px;font-size:13px;"></div>
   </div>
   <div class="card" style="margin-top:16px;">
     <h2>Zadnjih 40 linija loga</h2>
@@ -404,19 +456,9 @@ async function refresh() {
   document.getElementById('agent-info').innerHTML = a.running
     ? '<span class="status-dot on"></span>Aktivan (PID ' + esc(a.pid) + ')<br>Pokrenut: ' + esc(a.startedAt) + '<br>CPU: ' + esc(a.cpuPercent) + '% · RAM: ' + esc(a.memPercent) + '%'
     : '<span class="status-dot off"></span>Neaktivan';
+  if (d.run_id) document.getElementById('agent-info').append(' · '+d.status+' · '+d.run_id);
   document.getElementById('log-tail').textContent = d.logTail.join('\n');
-  document.getElementById('run-btn').disabled = a.running;
 }
-document.getElementById('run-btn').addEventListener('click', async () => {
-  const goal = document.getElementById('goal-input').value.trim();
-  if (!goal) return;
-  const msg = document.getElementById('run-msg');
-  msg.textContent = 'Pokrećem...';
-  const res = await fetch('/api/run', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({goal}) });
-  if (res.ok) { msg.textContent = 'Pokrenuto.'; document.getElementById('goal-input').value = ''; }
-  else { msg.textContent = 'Greška: ' + await res.text(); }
-  refresh();
-});
 refresh();
 setInterval(refresh, 3000);
 </script>
@@ -424,6 +466,7 @@ setInterval(refresh, 3000);
 </html>`
 
 func indexHandler(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Write([]byte(pageHTML))
 }
