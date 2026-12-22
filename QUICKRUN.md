@@ -26,6 +26,20 @@ curl -fsS http://127.0.0.1:8091/api/status
 
 Iz korijena projekta pokreni `npm run dev` i otvori [lokalnu aplikaciju](http://localhost:3000). Za zaustavljanje koristi Ctrl+C u odgovarajućem terminalu.
 
+### Jednom naredbom
+
+Umjesto gornja dva koraka (tunel + `npm run dev`) možeš koristiti `start.sh`: on sam provjeri je li tunel već otvoren, po potrebi ga otvori, i onda pokrene `npm run dev`.
+
+Priprema (jednom): u `.env.local` dodaj `SSH_TUNNEL_HOST=korisnik@adresa_servera` (zamijeni stvarnom adresom), zatim `chmod +x start.sh`.
+
+Odsad pokrećeš aplikaciju sa:
+
+```bash
+./start.sh
+```
+
+ili `npm run dev:all`.
+
 ## 3. Prvi zadatak
 
 **Prije novog zadatka spremi prethodni projekt.** Server zadano čisti radni prostor pri pokretanju.
